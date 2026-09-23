@@ -93,3 +93,41 @@ def test_refit_after_display_work_area_changes(app, monkeypatch):
     assert area.contains(dialog.frameGeometry())
     assert dialog._complete_btn.isVisible()
     dialog.close()
+
+
+def test_storage_warning_visible_without_critical_banner(app, monkeypatch):
+    from PySide6.QtWidgets import QLabel
+    monkeypatch.setattr(dialogs, 'load_settings', lambda: {})
+    specs = {'StorageHealth': [dict(model='Test SSD', status='Good', temperature=57,
+                                    percentage_used=16)]}
+    formatter = ReportFormatter()
+    for dialog in (dialogs.ReportPreviewDialog(specs, formatter),
+                   dialogs.ScanSummaryDialog([], specs)):
+        text = ' '.join(label.text() for label in dialog.findChildren(QLabel))
+        assert '57°C' in text
+        assert 'CRITICAL ISSUES' not in text and 'Critical Issues Found' not in text
+        assert 'All Clear' not in text
+        dialog.close()
+
+
+def test_packaged_icon_loads_at_windows_sizes(app):
+    from PySide6.QtGui import QIcon
+    from settings import get_assets_dir
+    from pathlib import Path
+    icon = QIcon(str(Path(get_assets_dir()) / 'icon.ico'))
+    assert not icon.isNull()
+    for size in (16, 24, 32, 48, 64, 128, 256):
+        assert not icon.pixmap(size, size).isNull()
+
+
+def test_mixed_summary_keeps_warning_under_separate_heading(app):
+    from PySide6.QtWidgets import QLabel
+    specs = {'StorageHealth': [dict(model='Test SSD', status='Good', temperature=57)]}
+    dialog = dialogs.ScanSummaryDialog(['Real critical fault'], specs)
+    labels = [label.text() for label in dialog.findChildren(QLabel)]
+    assert '⚠ Scan Findings' in labels
+    assert labels.index('Critical Issues') < labels.index('• Real critical fault')
+    warning_heading = labels.index('Storage Warnings — review, not critical')
+    assert warning_heading > labels.index('• Real critical fault')
+    assert '57°C' in labels[warning_heading + 1]
+    dialog.close()

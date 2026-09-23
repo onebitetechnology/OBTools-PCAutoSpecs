@@ -816,7 +816,7 @@ class MainWindow(QMainWindow):
                 "  Scan complete — review results and upload when ready\n",
                 'info'
             )
-            if issues:
+            if issues or ReportFormatter()._get_storage_warnings_list(specs_with_context):
                 QTimer.singleShot(
                     200,
                     lambda: ScanSummaryDialog(issues, specs_with_context, parent=self).exec()
@@ -1607,6 +1607,10 @@ def _run_application(app_start, log_file):
 
     # Create Qt application
     app = QApplication(sys.argv)
+    app.setWindowIcon(QIcon(str(Path(get_assets_dir()) / 'icon.ico')))
+    if sys.platform == 'win32':
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('OneBiteTechnology.PCAutoSpec')
     app.setStyleSheet(build_stylesheet())
 
     if not acquire_single_instance_lock():

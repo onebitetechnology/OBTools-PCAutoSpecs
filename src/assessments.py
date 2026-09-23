@@ -3,6 +3,7 @@ Unified Assessment System
 Single source of truth for severity levels, health assessments, and recommendations.
 All surfaces (GUI, logs, reports) derive from these functions.
 """
+import re
 
 # ============================================================================
 # SEVERITY LEVELS - Universal across all diagnostics
@@ -111,6 +112,16 @@ def assess_smart_status(smart_data, drive_model='Unknown Drive'):
                          ('uncorrectable_errors', 'uncorrectable errors')]:
         if (data.get(field) or 0) > 0:
             issues.append(f'{data[field]} {label}')
+    temp = data.get('temperature')
+    def temperature_threshold(kind):
+        match = re.search(rf'{kind}\s+Comp\.\s+Temp\.\s+Threshold:\s*(\d+)\s+Celsius', output)
+        value = int(match.group(1)) if match else None
+        return value if value is not None and 0 < value < 200 else None
+
+    warning_temp = temperature_threshold('Warning')
+    critical_temp = temperature_threshold('Critical')
+    if temp is not None and critical_temp is not None and temp >= critical_temp:
+        issues.append(f'Temperature {temp}°C reached drive critical threshold {critical_temp}°C')
     if issues:
         return result(SEVERITY_CRITICAL, 'SMART alert', '; '.join(issues),
                       'Back up data and investigate the reported SMART errors; replacement may be needed.',
@@ -121,9 +132,11 @@ def assess_smart_status(smart_data, drive_model='Unknown Drive'):
             issues.append(f'{data[field]} {label}')
     if status == 'Caution':
         issues.append('Drive reports a caution status')
-    temp = data.get('temperature')
-    if temp is not None and temp > 55:
-        issues.append(f'Elevated temperature: {temp}°C')
+    if temp is not None:
+        if warning_temp is not None and temp >= warning_temp:
+            issues.append(f'Temperature {temp}°C reached drive warning threshold {warning_temp}°C')
+        elif warning_temp is None and temp > 55:
+            issues.append(f'Elevated temperature: {temp}°C (generic 55°C guideline; drive warning threshold unavailable)')
 
     used = data.get('percentage_used')
     source = data.get('data_source', '')
@@ -137,7 +150,7 @@ def assess_smart_status(smart_data, drive_model='Unknown Drive'):
         if used >= 100:
             issues.append('Rated endurance estimate reached or exceeded')
         if issues:
-            return result(SEVERITY_WARN, 'Review needed', description,
+            return result(SEVERITY_WARN, 'Review needed', '; '.join(issues) + '; ' + description,
                           'Review SMART details, maintain backups and plan service based on the reported warnings.',
                           issues)
         if status == 'Good':

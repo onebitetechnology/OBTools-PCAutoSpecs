@@ -7,7 +7,7 @@ def test_versions_and_prerelease():
     settings=re.search(r"APP_VERSION = ['\"]([^'\"]+)", (ROOT/'src/settings.py').read_text(encoding='utf-8')).group(1)
     package=re.search(r'__version__ = "([^"]+)', (ROOT/'src/__init__.py').read_text(encoding='utf-8')).group(1)
     installer=re.search(r'AppVersion=(.+)', (ROOT/'installer/PCAutoSpec.iss').read_text(encoding='utf-8')).group(1)
-    assert settings==package==installer=='2.2.45-beta.55'
+    assert settings==package==installer=='2.2.45-beta.56'
     workflow=(ROOT/'.github/workflows/windows-release.yml').read_text(encoding='utf-8')
     assert "prerelease: ${{ contains(github.ref_name, '-beta') || contains(github.ref_name, '-rc') }}" in workflow
 

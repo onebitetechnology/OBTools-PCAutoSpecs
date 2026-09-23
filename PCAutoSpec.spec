@@ -50,6 +50,7 @@ exe = EXE(
     [],
     exclude_binaries=True,
     name="PCAutoSpec",
+    icon=str(project_root / "assets" / "icon.ico"),
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

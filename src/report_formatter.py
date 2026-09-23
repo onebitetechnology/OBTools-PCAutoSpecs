@@ -51,6 +51,9 @@ class ReportFormatter:
             critical = self._format_critical_issues(specs)
             if critical:
                 sections.append(critical)
+            warnings = self._get_storage_warnings_list(specs)
+            if warnings:
+                sections.append(['<strong>Storage Warnings</strong>'] + [f'- {item}' for item in warnings])
 
             sections.append(self._format_cpu_section(specs))
             sections.append(self._format_ram_section(specs))
@@ -571,6 +574,19 @@ class ReportFormatter:
 
         return lines
 
+    def _get_storage_warnings_list(self, specs) -> list:
+        if 'storage' in specs.get('_job_skip_cats', set()):
+            return []
+        warnings = []
+        for drive in specs.get('StorageHealth', []):
+            model = drive.get('model', 'Unknown Drive')
+            if 'USB' in model.upper():
+                continue
+            assessment = assess_smart_status(drive, model)
+            if assessment['severity'] in ('WARN', 'CAUTION'):
+                warnings.append(f"Storage Health: {model} — {assessment['description']}")
+        return warnings
+
     def _get_critical_issues_list(self, specs) -> list:
         """Return just the list of critical issue strings — used by the scan summary popup."""
         issues = []
@@ -585,14 +601,8 @@ class ReportFormatter:
                 if 'USB' in model.upper():
                     continue
                 smart_assessment = assess_smart_status(drive, model)
-                if smart_assessment['severity'] in ['WARN', 'CAUTION', 'CRITICAL']:
-                    status_label = smart_assessment['label']
-                    if drive.get('percentage_used') is not None:
-                        issues.append(f"Storage Health: {model} — {status_label} ({drive['percentage_used']:g}% endurance used)")
-                    elif drive.get('health_percent'):
-                        issues.append(f"Storage Health: {model} — {status_label} ({drive['health_percent']:.0f}% health)")
-                    else:
-                        issues.append(f"Storage Health: {model} — {status_label}")
+                if smart_assessment['severity'] == 'CRITICAL':
+                    issues.append(f"Storage Health: {model} — {smart_assessment['description']}")
 
         # Device Manager
         device_errors = specs.get('DeviceManagerErrors', [])
@@ -775,24 +785,9 @@ class ReportFormatter:
                 # Use unified SMART assessment
                 smart_assessment = assess_smart_status(drive, model)
 
-                # Flag WARN/CAUTION/CRITICAL severity issues
-                if smart_assessment['severity'] in ['WARN', 'CAUTION', 'CRITICAL']:
-                    # Build consistent status line
-                    status_label = smart_assessment['label']
-
-                    # For "Failed" SMART reads, clarify
-                    if status_label in ['Failed', 'Unknown']:
-                        status_desc = f"{status_label} SMART read"
-                    else:
-                        # For Caution/Critical, include health %
-                        if drive.get('percentage_used') is not None:
-                            status_desc = f"{status_label} ({drive['percentage_used']:g}% endurance used)"
-                        elif drive.get('health_percent'):
-                            status_desc = f"{status_label} ({drive['health_percent']:.0f}% health)"
-                        else:
-                            status_desc = status_label
-
-                    issues.append(f"Storage Health: {model} - {status_desc}")
+                # Ordinary storage warnings have their own section.
+                if smart_assessment['severity'] == 'CRITICAL':
+                    issues.append(f"Storage Health: {model} - {smart_assessment['description']}")
 
         # Check for Device Manager errors
         device_errors = specs.get('DeviceManagerErrors', [])
@@ -1410,6 +1405,8 @@ class ReportFormatter:
 
             # Health status
             status_parts = [smart_assessment['label']]
+            if smart_assessment.get('issues'):
+                status_parts.append('; '.join(smart_assessment['issues']))
             if drive.get('percentage_used') is not None:
                 status_parts.append(f"{drive['percentage_used']:g}% endurance used")
             elif drive.get('health_percent') is not None:

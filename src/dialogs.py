@@ -2225,6 +2225,17 @@ class ReportPreviewDialog(ScreenFitDialog):
 
             layout.addWidget(issues_widget)
 
+        storage_warnings = self._formatter._get_storage_warnings_list(self._specs)
+        if storage_warnings:
+            warning_title = QLabel('Storage Warnings — review, not critical')
+            warning_title.setStyleSheet('color: #F59E0B; font-weight: bold;')
+            layout.addWidget(warning_title)
+            for warning in storage_warnings:
+                warning_row = QLabel(warning)
+                warning_row.setWordWrap(True)
+                warning_row.setStyleSheet(f"color: {COLORS['text_primary']};")
+                layout.addWidget(warning_row)
+
         # ── Tech Notes ───────────────────────────────────────────
         notes_lbl = QLabel("Tech Notes  (optional — will be included in the report)")
         notes_lbl.setStyleSheet(
@@ -2587,8 +2598,11 @@ class ScanSummaryDialog(QDialog):
 
     def __init__(self, issues, specs=None, parent=None):
         super().__init__(parent)
+        from report_formatter import ReportFormatter
+        storage_warnings = ReportFormatter()._get_storage_warnings_list(specs or {})
+        critical_count = len(issues)
         self.setWindowTitle("Scan Complete — Summary")
-        self.setFixedSize(480, min(120 + len(issues) * 36, 480))
+        self.setFixedSize(480, min(180 + (len(issues) + len(storage_warnings)) * 60, 560))
         self.setStyleSheet(f"background-color: {COLORS['bg_root']};")
         self.setWindowFlags(self.windowFlags() & ~Qt.WindowContextHelpButtonHint)
         self._specs = specs or {}
@@ -2600,13 +2614,14 @@ class ScanSummaryDialog(QDialog):
         # ── Header ────────────────────────────────────────────────
         header = QWidget()
         header.setFixedHeight(48)
-        has_issues = len(issues) > 0
-        header_color = COLORS.get('error', '#EF4444') if has_issues else COLORS.get('success', '#10B981')
+        has_issues = bool(issues or storage_warnings)
+        header_color = (COLORS.get('error', '#EF4444') if critical_count else
+                        '#B45309' if storage_warnings else COLORS.get('success', '#10B981'))
         header.setStyleSheet(f"background-color: {header_color};")
         h_lay = QHBoxLayout(header)
         h_lay.setContentsMargins(20, 0, 20, 0)
         icon = "⚠ " if has_issues else "✓ "
-        title_text = f"{icon}{'Critical Issues Found' if has_issues else 'All Clear'}"
+        title_text = f"{icon}{'Scan Findings' if critical_count and storage_warnings else 'Critical Issues Found' if critical_count else 'Warnings to Review' if storage_warnings else 'All Clear'}"
         title = QLabel(title_text)
         title.setStyleSheet(
             "color: #FFFFFF; font-size: 14px; font-weight: bold;")
@@ -2618,19 +2633,33 @@ class ScanSummaryDialog(QDialog):
         body.setContentsMargins(24, 18, 24, 18)
         body.setSpacing(8)
 
-        if has_issues:
+        if issues:
+            if storage_warnings:
+                critical_heading = QLabel('Critical Issues')
+                critical_heading.setStyleSheet('color: #EF4444; font-weight: bold;')
+                body.addWidget(critical_heading)
             for issue in issues:
                 row = QLabel(f"• {issue}")
                 row.setStyleSheet(
                     f"color: {COLORS['text_primary']}; font-size: 12px;")
                 row.setWordWrap(True)
                 body.addWidget(row)
-        else:
+        elif not storage_warnings:
             ok = QLabel("No critical issues detected. System appears healthy.")
             ok.setStyleSheet(
                 f"color: {COLORS['text_primary']}; font-size: 12px;")
             ok.setWordWrap(True)
             body.addWidget(ok)
+
+        if storage_warnings:
+            warning_heading = QLabel('Storage Warnings — review, not critical')
+            warning_heading.setStyleSheet('color: #F59E0B; font-weight: bold;')
+            body.addWidget(warning_heading)
+            for warning in storage_warnings:
+                row = QLabel(warning)
+                row.setWordWrap(True)
+                row.setStyleSheet(f"color: {COLORS['text_primary']}; font-size: 12px;")
+                body.addWidget(row)
 
         guidance_lines = self._build_guidance_lines()
         if guidance_lines:

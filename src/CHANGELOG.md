@@ -2,6 +2,12 @@
 
 ---
 
+## v2.2.45-beta.56 — 2026-09-23
+
+- Use drive-reported NVMe warning and critical temperature thresholds when available; retain an explicitly labelled generic guideline when unavailable.
+- Show the actual storage warning or failure reason, with ordinary storage warnings separated from critical issues in scan summaries and uploaded reports.
+- Add the approved black-background PC-pulse icon to the application, Windows executable, taskbar identity and installer.
+
 ## v2.2.45-beta.54 — 2026-09-09
 
 Combined diagnostic correctness and reliability candidate; physical USB qualification is pending.
