@@ -77,124 +77,92 @@ def assess_battery_health(health_percent, cycle_count=None):
 # ============================================================================
 
 def assess_smart_status(smart_data, drive_model='Unknown Drive'):
-    """
-    Unified SMART health assessment.
-    
-    Args:
-        smart_data: Dictionary with SMART attributes
-        drive_model: Drive model name
-        
-    Returns:
-        dict with keys: severity, label, description, recommendation, issues[]
-    """
-    if not smart_data:
-        return {
-            'severity': SEVERITY_NOTICE,
-            'label': 'No Data',
-            'description': 'SMART data unavailable — could not query drive',
-            'recommendation': 'Verify drive health manually if concerned',
-            'issues': [],
-            'color_category': 'info'
-        }
-    
-    status = smart_data.get('status', 'Unknown')
-    health_percent = smart_data.get('health_percent')
-    
-    # Special cases first
+    """Keep drive-reported errors separate from endurance consumption."""
+    data = smart_data or {}
+    status = data.get('status', 'Unknown')
+
+    def result(severity, label, description, recommendation, issues=None):
+        color = {SEVERITY_OK: 'success', SEVERITY_NOTICE: 'info',
+                 SEVERITY_WARN: 'warning', SEVERITY_CRITICAL: 'error'}[severity]
+        return dict(severity=severity, label=label, description=description,
+                    recommendation=recommendation, issues=issues or [], color_category=color)
+
     if status == 'N/A':
-        return {
-            'severity': SEVERITY_OK,
-            'label': 'N/A',
-            'description': 'SMART not applicable (USB device)',
-            'recommendation': 'SMART data not reliable for USB devices',
-            'issues': [],
-            'color_category': 'info'
-        }
-    
-    if status in ('Unknown', 'Error') or health_percent is None:
-        # Check if the drive's own health assessment genuinely failed
-        # (smartctl: "SMART overall-health self-assessment test result: FAILED")
-        # vs. our query simply failing to complete (Error|0|Unknown|SMART_FAILED sentinel)
-        full_output = smart_data.get('full_smart_output', '') or ''
-        drive_reported_failure = 'self-assessment test result: FAILED' in full_output
+        return result(SEVERITY_OK, 'N/A', 'SMART not applicable (USB device)',
+                      'SMART data not reliable for USB devices')
 
-        if drive_reported_failure:
-            return {
-                'severity': SEVERITY_WARN,
-                'label': 'SMART Failed',
-                'description': 'Drive self-assessment returned FAILED',
-                'recommendation': 'Back up data immediately — drive may be failing',
-                'issues': ['Drive reported SMART failure in self-assessment test'],
-                'color_category': 'warning'
-            }
-        return {
-            'severity': SEVERITY_NOTICE,
-            'label': 'SMART unavailable',
-            'description': 'Drive detected but SMART health data could not be read',
-            'recommendation': 'Verify drive health manually if concerned (e.g. CrystalDiskInfo)',
-            'issues': [],
-            'color_category': 'info'
-        }
-    
-    # Health-based assessment
     issues = []
-    
-    # Check for critical SMART attributes
-    if smart_data.get('reallocated_sectors', 0) > 0:
-        issues.append(f"{smart_data['reallocated_sectors']} reallocated sectors")
-    if smart_data.get('pending_sectors', 0) > 0:
-        issues.append(f"{smart_data['pending_sectors']} pending sectors")
-    if smart_data.get('uncorrectable_errors', 0) > 0:
-        issues.append(f"{smart_data['uncorrectable_errors']} uncorrectable errors")
-    
-    # High runtime
-    power_on_hours = smart_data.get('power_on_hours', 0)
-    if power_on_hours > 40000:  # ~4.5 years continuous
-        issues.append(f"High runtime: {power_on_hours}h ({power_on_hours//8760} years)")
-    
-    # Temperature
-    temp = smart_data.get('temperature')
-    if temp and temp > 55:
-        issues.append(f"Elevated temperature: {temp}°C")
-    
-    # Final assessment
-    if health_percent >= 85:
-        if issues:
-            return {
-                'severity': SEVERITY_NOTICE,
-                'label': 'Good',
-                'description': f'{health_percent}% health, minor concerns',
-                'recommendation': 'Monitor SMART status monthly',
-                'issues': issues,
-                'color_category': 'success'
-            }
-        return {
-            'severity': SEVERITY_OK,
-            'label': 'Healthy',
-            'description': f'{health_percent}% health',
-            'recommendation': 'No action needed',
-            'issues': [],
-            'color_category': 'success'
-        }
-    elif health_percent >= 70:
-        return {
-            'severity': SEVERITY_WARN,
-            'label': 'Caution',
-            'description': f'{health_percent}% health, wear detected',
-            'recommendation': 'Backup data, monitor closely, plan replacement',
-            'issues': issues,
-            'color_category': 'warning'
-        }
-    else:
-        return {
-            'severity': SEVERITY_CRITICAL,
-            'label': 'Critical',
-            'description': f'{health_percent}% health, high risk of failure',
-            'recommendation': 'BACKUP DATA NOW - Replace drive immediately',
-            'issues': issues,
-            'color_category': 'error'
-        }
+    output = data.get('full_smart_output', '') or ''
+    # Older collectors synthesized Bad/Caution from a wear score. Explicit
+    # SMART output wins over that legacy label; attribute errors still win below.
+    if 'self-assessment test result: PASSED' in output:
+        status = 'Good'
+    if status in ('Bad', 'Failed') or 'self-assessment test result: FAILED' in output:
+        issues.append('Drive reported SMART failure')
+    critical = data.get('critical_warning')
+    try:
+        critical = int(critical, 16) if isinstance(critical, str) else int(critical or 0)
+    except (ValueError, TypeError):
+        critical = 0
+    if critical:
+        issues.append(f'NVMe critical warning: 0x{critical:02X}')
+    for field, label in [('media_errors', 'media/data-integrity errors'),
+                         ('pending_sectors', 'pending sectors'),
+                         ('uncorrectable_errors', 'uncorrectable errors')]:
+        if (data.get(field) or 0) > 0:
+            issues.append(f'{data[field]} {label}')
+    if issues:
+        return result(SEVERITY_CRITICAL, 'SMART alert', '; '.join(issues),
+                      'Back up data and investigate the reported SMART errors; replacement may be needed.',
+                      issues)
 
+    for field, label in [('reallocated_sectors', 'reallocated sectors')]:
+        if (data.get(field) or 0) > 0:
+            issues.append(f'{data[field]} {label}')
+    if status == 'Caution':
+        issues.append('Drive reports a caution status')
+    temp = data.get('temperature')
+    if temp is not None and temp > 55:
+        issues.append(f'Elevated temperature: {temp}°C')
+
+    used = data.get('percentage_used')
+    source = data.get('data_source', '')
+    if source == 'ESTIMATED' and not issues:
+        return result(SEVERITY_NOTICE, 'SMART unavailable',
+                      'Only estimated health data is available',
+                      'Obtain actual SMART data before assessing drive condition.')
+    passed_label = 'Windows health normal' if 'WINDOWS_HEALTH' in source else 'SMART passed'
+    if used is not None:
+        description = f'{used:g}% endurance used (manufacturer estimate)'
+        if used >= 100:
+            issues.append('Rated endurance estimate reached or exceeded')
+        if issues:
+            return result(SEVERITY_WARN, 'Review needed', description,
+                          'Review SMART details, maintain backups and plan service based on the reported warnings.',
+                          issues)
+        if status == 'Good':
+            return result(SEVERITY_OK, passed_label, description,
+                          'Maintain backups; endurance used alone does not predict a failure date.')
+        return result(SEVERITY_NOTICE, 'SMART status unavailable', description,
+                      'Wear data is available, but verify the overall SMART status.')
+
+    if issues:
+        return result(SEVERITY_WARN, 'Review needed', '; '.join(issues),
+                      'Review SMART details and maintain backups.', issues)
+    if status != 'Good':
+        return result(SEVERITY_NOTICE, 'SMART unavailable',
+                      'Overall SMART status could not be verified',
+                      'Verify drive health manually if concerned')
+
+    health = data.get('health_percent')
+    if health is not None and health < 85:
+        return result(SEVERITY_NOTICE, 'Wear reported',
+                      f'Drive-reported remaining-life/health indicator: {health:g}%',
+                      'Monitor the vendor-specific indicator and maintain backups; it does not predict a failure date.')
+    description = ('Windows reports normal health; direct SMART unavailable'
+                   if 'WINDOWS_HEALTH' in source else 'Drive reports a passing SMART status')
+    return result(SEVERITY_OK, passed_label, description,
+                  'Maintain normal backups and monitor SMART changes.')
 
 # ============================================================================
 # DRIVER STATUS ASSESSMENT
@@ -341,4 +309,3 @@ def assess_memory_usage(percent_used):
             'label': 'Critical',
             'color_category': 'error'
         }
-

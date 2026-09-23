@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 from urllib.parse import quote
 
-from PySide6.QtCore import Qt, QTimer, Signal, QUrl, QDateTime, QEvent
+from PySide6.QtCore import Qt, QTimer, Signal, QUrl, QDateTime, QEvent, QRect
 from PySide6.QtGui import QPalette, QColor, QDesktopServices
 
 from PySide6.QtWidgets import (
@@ -40,6 +40,45 @@ from updater import get_pending_update, launch_pending_update
 from workers import UpdateCheckWorker, UpdateDownloadWorker
 
 README_FILENAME = "PC AutoSpec Read Me.md"
+
+
+class ScreenFitDialog(QDialog):
+    """Keep scroll-backed dialogs inside the active screen's logical work area."""
+
+    preferred_size = (920, 780)
+
+    def _available_geometry(self):
+        screen = self.screen() or QApplication.primaryScreen()
+        return screen.availableGeometry() if screen else QRect(0, 0, 1024, 768)
+
+    def _fit_to_screen(self, *args):
+        available = self._available_geometry()
+        # Leave room for native title bars, resize borders and a small margin.
+        width = max(1, available.width() - 32)
+        height = max(1, available.height() - 64)
+        self.setMinimumSize(min(480, width), min(300, height))
+        self.setMaximumSize(width, height)
+        self.resize(min(self.preferred_size[0], width),
+                    min(self.preferred_size[1], height))
+        self.move(available.x() + (available.width() - self.frameGeometry().width()) // 2,
+                  available.y() + (available.height() - self.frameGeometry().height()) // 2)
+
+    def _watch_screen(self, screen):
+        previous = getattr(self, '_fit_screen', None)
+        if previous is not None:
+            previous.availableGeometryChanged.disconnect(self._fit_to_screen)
+        self._fit_screen = screen
+        if screen is not None:
+            screen.availableGeometryChanged.connect(self._fit_to_screen)
+        self._fit_to_screen()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        handle = self.windowHandle()
+        if handle and not getattr(self, '_fit_connected', False):
+            handle.screenChanged.connect(self._watch_screen)
+            self._fit_connected = True
+        self._watch_screen(self.screen())
 
 
 class FitToDisplayHeader(QWidget):
@@ -981,9 +1020,10 @@ class KeyboardTestKeyButton(QPushButton):
         event.accept()
 
 
-class KeyboardTestDialog(QDialog):
+class KeyboardTestDialog(ScreenFitDialog):
     """Interactive onscreen keyboard test used during full scans."""
 
+    preferred_size = (1100, 700)
     DUPLICATE_THRESHOLD_MS = 150
 
     REQUIRED_KEYS = [
@@ -1040,7 +1080,7 @@ class KeyboardTestDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Keyboard Test")
         self.setModal(True)
-        self.setMinimumSize(1040, 560)
+        self.setWindowFlag(Qt.WindowMaximizeButtonHint, True)
         self.setStyleSheet(f"background-color: {COLORS['bg_root']};")
         self.setFocusPolicy(Qt.StrongFocus)
 
@@ -1078,7 +1118,8 @@ class KeyboardTestDialog(QDialog):
         header_layout.addStretch()
         outer.addWidget(header)
 
-        body = QVBoxLayout()
+        content = QWidget()
+        body = QVBoxLayout(content)
         body.setContentsMargins(24, 22, 24, 22)
         body.setSpacing(14)
 
@@ -1136,6 +1177,7 @@ class KeyboardTestDialog(QDialog):
         body.addWidget(self._optional_lbl)
 
         legend = QLabel("Grey = untested   •   Green = registered   •   Yellow = not present on this keyboard   •   Red = instant duplicate bounce or missing after completion")
+        legend.setWordWrap(True)
         legend.setStyleSheet(
             f"color: {COLORS['text_tertiary']}; font-size: 9pt;"
         )
@@ -1143,7 +1185,15 @@ class KeyboardTestDialog(QDialog):
 
         body.addStretch()
 
+        self._content_scroll = QScrollArea()
+        self._content_scroll.setWidgetResizable(True)
+        self._content_scroll.setFrameShape(QFrame.NoFrame)
+        self._content_scroll.setFocusPolicy(Qt.NoFocus)
+        self._content_scroll.setWidget(content)
+        outer.addWidget(self._content_scroll, 1)
+
         btn_row = QHBoxLayout()
+        btn_row.setContentsMargins(16, 10, 16, 10)
         btn_row.addStretch()
 
         self._skip_btn = QPushButton("Skip / Close")
@@ -1160,9 +1210,17 @@ class KeyboardTestDialog(QDialog):
         self._complete_btn.clicked.connect(self._complete_test)
         btn_row.addWidget(self._complete_btn)
 
-        body.addLayout(btn_row)
-        outer.addLayout(body)
+        outer.addLayout(btn_row)
         self._refresh_summary()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        # Shrink the keyboard on low-resolution/scaled displays; horizontal
+        # scrolling remains available when readable keys cannot fit anymore.
+        unit = max(30, min(48, int((self.width() - 120) / 20)))
+        for token, button in self._key_labels.items():
+            button.setMinimumWidth(int(unit * self.KEY_SPANS.get(token, 1.0)))
+            button.setFixedHeight(max(32, min(44, self.height() // 15)))
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -1330,19 +1388,25 @@ class KeyboardTestDialog(QDialog):
         QTimer.singleShot(0, self.setFocus)
 
     @staticmethod
-    def _modifier_token_from_native_codes(key, scancode, virtual_key):
+    def _modifier_token_from_native_codes(key, scancode, virtual_key, native_modifiers=0):
+        # Qt 6 Windows uses 0xE000-prefixed scan codes. Older event sources
+        # may use 0x100 or 0xE00, or the native ExtendedKey modifier bit.
+        right_ctrl = scancode in (285, 3613, 0xE01D) or bool(native_modifiers & 0x01000000)
+        right_alt = scancode in (312, 3640, 0xE038) or bool(native_modifiers & 0x01000000)
+        if key == Qt.Key_AltGr:
+            return 'RAlt'
         if virtual_key == 0xA3:
             return 'RCtrl'
         if virtual_key == 0xA2:
             return 'LCtrl'
         if virtual_key == 0x11:
-            return 'RCtrl' if scancode in (285, 3613) else 'LCtrl'
+            return 'RCtrl' if right_ctrl else 'LCtrl'
         if virtual_key == 0xA5:
             return 'RAlt'
         if virtual_key == 0xA4:
             return 'LAlt'
         if virtual_key == 0x12:
-            return 'RAlt' if scancode in (312, 3640) else 'LAlt'
+            return 'RAlt' if right_alt else 'LAlt'
         if virtual_key == 0xA1:
             return 'RShift'
         if virtual_key == 0xA0:
@@ -1352,7 +1416,16 @@ class KeyboardTestDialog(QDialog):
         if virtual_key == 0x5B:
             return 'LWin'
 
+        if key == Qt.Key_Control:
+            return 'RCtrl' if right_ctrl else 'LCtrl'
+        if key == Qt.Key_Alt:
+            return 'RAlt' if right_alt else 'LAlt'
+
         scan_code_map = {
+            0xE01D: 'RCtrl',
+            0xE038: 'RAlt',
+            0xE05B: 'LWin',
+            0xE05C: 'RWin',
             29: 'LCtrl',
             285: 'RCtrl',
             3613: 'RCtrl',
@@ -1369,12 +1442,6 @@ class KeyboardTestDialog(QDialog):
         if scancode in scan_code_map:
             return scan_code_map[scancode]
 
-        if key == Qt.Key_Control:
-            return 'RCtrl' if scancode in (285, 3613) else 'LCtrl'
-        if key == Qt.Key_Alt:
-            return 'RAlt' if scancode in (312, 3640) else 'LAlt'
-        if key == Qt.Key_AltGr:
-            return 'RAlt'
         if key == Qt.Key_Shift:
             return 'RShift' if scancode in (54,) else 'LShift'
         if key == Qt.Key_Meta:
@@ -1408,7 +1475,8 @@ class KeyboardTestDialog(QDialog):
         if Qt.Key_0 <= key <= Qt.Key_9:
             return chr(ord('0') + (key - Qt.Key_0))
 
-        modifier_token = self._modifier_token_from_native_codes(key, scancode, virtual_key)
+        modifier_token = self._modifier_token_from_native_codes(
+            key, scancode, virtual_key, event.nativeModifiers())
         if modifier_token:
             return modifier_token
 
@@ -1996,7 +2064,7 @@ class DetailDialog(QDialog):
 
 # ─── Report Preview Dialog ───────────────────────────────────────────
 
-class ReportPreviewDialog(QDialog):
+class ReportPreviewDialog(ScreenFitDialog):
     """Rendered HTML preview matching RepairDesk's note display.
 
     Shows the diagnostic report as it will appear in RepairDesk.
@@ -2015,8 +2083,7 @@ class ReportPreviewDialog(QDialog):
                  initial_upload_scope=DEFAULT_UPLOAD_SCOPE):
         super().__init__(parent)
         self.setWindowTitle("Scan Summary / Upload")
-        self.resize(920, 780)
-        self.setMinimumSize(700, 550)
+        self.setWindowFlag(Qt.WindowMaximizeButtonHint, True)
 
         self._specs = dict(specs or {})
         self._formatter = formatter
@@ -2031,7 +2098,10 @@ class ReportPreviewDialog(QDialog):
 
         self.setStyleSheet(f"background-color: {COLORS['bg_root']};")
 
-        layout = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        content = QWidget()
+        layout = QVBoxLayout(content)
         layout.setContentsMargins(16, 0, 16, 12)
         layout.setSpacing(6)
 
@@ -2243,6 +2313,7 @@ class ReportPreviewDialog(QDialog):
         layout.addWidget(preview_lbl)
 
         self._editor = QTextEdit()
+        self._editor.setMinimumHeight(180)
         self._editor.setStyleSheet(
             "background-color: #FFFFFF; "
             "color: #111827; "
@@ -2279,12 +2350,23 @@ class ReportPreviewDialog(QDialog):
         self._details_collapsed = bool(prefill_ticket or prefill_tech_name)
         self._sync_details_editor()
 
+        self._content_scroll = QScrollArea()
+        self._content_scroll.setWidgetResizable(True)
+        self._content_scroll.setFrameShape(QFrame.NoFrame)
+        self._content_scroll.setWidget(content)
+        outer.addWidget(self._content_scroll, 1)
+
+        footer = QWidget()
+        footer_layout = QVBoxLayout(footer)
+        footer_layout.setContentsMargins(16, 8, 16, 8)
+        outer.addWidget(footer)
+
         # ── Upload button ────────────────────────────────────────
         self._upload_btn = QPushButton()
         self._upload_btn.setCursor(Qt.PointingHandCursor)
         self._upload_btn.setFixedHeight(48)
         self._upload_btn.clicked.connect(self._on_upload_clicked)
-        layout.addWidget(self._upload_btn)
+        footer_layout.addWidget(self._upload_btn)
         self._update_upload_button()
 
         # ── Secondary buttons row ────────────────────────────────
@@ -2305,7 +2387,7 @@ class ReportPreviewDialog(QDialog):
         close_btn.clicked.connect(self.reject)
         btn_bar.addWidget(close_btn)
 
-        layout.addLayout(btn_bar)
+        footer_layout.addLayout(btn_bar)
 
     def _set_upload_scope(self, scope, rebuild=True):
         """Apply the active upload mode and optionally regenerate the preview."""

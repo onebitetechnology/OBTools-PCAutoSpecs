@@ -5,6 +5,7 @@ Fixed issues: storage duplication, serial number detection, enhanced GPU info, b
 """
 
 import platform
+from assessments import assess_smart_status
 from hardware_classification import classify_intel_cpu, normalize_cpu_clocks, classify_drive_identity, classify_display_connection, normalize_panel_size
 import sys
 import logging
@@ -1124,17 +1125,14 @@ def _get_windows_specs(log_callback=None, progress_callback=None, spec_callback=
         specs['StorageHealth'] = _get_storage_health_structured(com_wmi)
         specs['Storage'] = _get_storage_info(com_wmi, specs['StorageHealth'])
     if specs['StorageHealth']:
-        # Categorize drives: healthy, unhealthy, failed SMART, N/A (USB)
-        # FIX: score is nested in interpretation dict, not top level
+        # Use the same evidence-based severity as GUI and report consumers.
         healthy_drives = [h for h in specs['StorageHealth'] 
-                          if h.get('interpretation', {}).get('score') is not None 
-                          and h.get('interpretation', {}).get('score') >= 85]
+                          if assess_smart_status(h)['severity'] in ('OK', 'NOTICE')
+                          and h.get('status') == 'Good']
         unhealthy_drives = [h for h in specs['StorageHealth'] 
-                            if h.get('interpretation', {}).get('score') is not None 
-                            and h.get('interpretation', {}).get('score') < 85]
+                            if assess_smart_status(h)['severity'] in ('WARN', 'CRITICAL')]
         no_data_drives = [h for h in specs['StorageHealth'] 
-                          if h.get('interpretation', {}).get('score') is None 
-                          and h.get('status') in ['Error', 'Unknown']]
+                          if assess_smart_status(h)['severity'] == 'NOTICE' and h.get('status') != 'Good']
         na_drives = [h for h in specs['StorageHealth'] if h.get('status') == 'N/A']
         
         # Count issues: unhealthy (low health) + no data (can't assess)
@@ -1148,7 +1146,7 @@ def _get_windows_specs(log_callback=None, progress_callback=None, spec_callback=
             # Mixed results - some good, some bad/unknown
             issue_breakdown = []
             if unhealthy_drives:
-                issue_breakdown.append(f"{len(unhealthy_drives)} unhealthy")
+                issue_breakdown.append(f"{len(unhealthy_drives)} requiring review")
             if no_data_drives:
                 issue_breakdown.append(f"{len(no_data_drives)} unknown")
             
@@ -1156,12 +1154,12 @@ def _get_windows_specs(log_callback=None, progress_callback=None, spec_callback=
             
             # Detailed logging for diagnostics - only emit alerts, not duplicate summaries
             for drive in unhealthy_drives:
-                health_score = drive.get('interpretation', {}).get('score', 0)
-                logging.warning(f"Storage alert: {drive.get('model', 'Unknown')} - Health {health_score}% (degraded) [TAG:STORAGE UNHEALTHY model=\"{drive.get('model', 'Unknown')}\" health={health_score}]")
+                assessment = assess_smart_status(drive)
+                logging.warning(f"Storage alert: {drive.get('model', 'Unknown')} - {assessment['label']}: {assessment['description']}")
             for drive in no_data_drives:
                 logging.warning(f"Storage alert: {drive.get('model', 'Unknown')} - SMART data unavailable (verify manually) [TAG:STORAGE NO_DATA model=\"{drive.get('model', 'Unknown')}\"]")
         else:
-            log_message(f" All drives healthy\n")
+            log_message(f" No SMART failure alerts detected\n")
             logging.info(f"SMART health check: {len(healthy_drives)} drive(s) healthy, {len(na_drives)} USB/external skipped [TAG:SMART ALL_HEALTHY count={len(healthy_drives)}]")
     
     _emit_specs()
@@ -2130,12 +2128,13 @@ def _get_ram_info(com_wmi):
     """
     try:
         # Get total RAM and usage
-        ram_total_gb = round(psutil.virtual_memory().total / (1024**3), 2)
-        ram_used_gb = round(psutil.virtual_memory().used / (1024**3), 2)
-        ram_available_gb = round(psutil.virtual_memory().available / (1024**3), 2)
-        ram_percent = psutil.virtual_memory().percent
+        memory = psutil.virtual_memory()
+        ram_total_gb = round(memory.total / (1024**3), 2)
+        ram_available_gb = round(memory.available / (1024**3), 2)
+        ram_percent = memory.percent
         
-        ram_summary = f"{ram_total_gb} GB"
+        ram_summary = f"{ram_total_gb:g} GB usable"
+        installed_capacity = False
         ram_module_lines = []
         
         # Get detailed RAM module info via COM/WMI
@@ -2143,6 +2142,19 @@ def _get_ram_info(com_wmi):
             try:
                 items = _query_com_wmi(com_wmi, "Win32_PhysicalMemory")
                 if items and items.Count > 0:
+                    # Installed capacity includes hardware-reserved RAM that
+                    # Windows excludes from its usable-memory total. Only use
+                    # a complete, consistent set of module capacities.
+                    try:
+                        capacities = [int(items.ItemIndex(i).Properties_("Capacity").Value)
+                                      for i in range(items.Count)]
+                        if all(size > 0 for size in capacities) and sum(capacities) >= memory.total:
+                            installed_gb = sum(capacities) / (1024**3)
+                            ram_summary = f"{installed_gb:g} GB installed"
+                            installed_capacity = True
+                    except (TypeError, ValueError, OverflowError, AttributeError):
+                        pass
+
                     # Get type/speed from first module for summary
                     first_module = items.ItemIndex(0)
                     ram_type_code = first_module.Properties_("SMBIOSMemoryType").Value
@@ -2161,9 +2173,9 @@ def _get_ram_info(com_wmi):
                     
                     # Build summary line
                     if ram_type and ram_speed:
-                        ram_summary = f"{ram_total_gb} GB {ram_type} @ {ram_speed}MHz ({module_count} module{'s' if module_count > 1 else ''})"
+                        ram_summary += f" {ram_type} @ {ram_speed}MHz ({module_count} module{'s' if module_count > 1 else ''})"
                     elif ram_type:
-                        ram_summary = f"{ram_total_gb} GB {ram_type} ({module_count} module{'s' if module_count > 1 else ''})"
+                        ram_summary += f" {ram_type} ({module_count} module{'s' if module_count > 1 else ''})"
                     
                     # Build per-DIMM details
                     for i in range(items.Count):
@@ -2203,6 +2215,8 @@ def _get_ram_info(com_wmi):
                 logging.debug(f"Could not get RAM module details: {e}")
         
         # Add usage info to summary
+        if installed_capacity:
+            ram_summary += f" - {ram_total_gb:g} GB usable"
         ram_summary += f" - {ram_percent:.1f}% used, {ram_available_gb:.1f} GB available"
         
         # Return summary only in main field - per-DIMM details will be shown separately
@@ -4239,7 +4253,8 @@ def _get_laptop_model(com_wmi):
                                 matched_mobo = mobo
                                 break
                         
-                        if matched_mobo:
+                        portable = matched_mobo and _get_system_type(com_wmi).startswith(('Laptop', 'Tablet', 'Convertible', 'Detachable'))
+                        if matched_mobo and not portable:
                             # This is a custom build - return Not Available so GUI shows "Custom Build"
                             logging.debug(f"  [CUSTOM] Detected motherboard manufacturer '{matched_mobo}' - Custom Build")
                             return "Not Available"
@@ -4879,7 +4894,7 @@ def _get_disk_smart_structured(disk_index):
                         foreach ($port in $csmiPorts) {
                             $csmiPath = "/dev/$($port.Groups[1].Value)"
                             $smartInfo = & $smartctlPath -a -d ata $csmiPath 2>&1
-                            if ($LASTEXITCODE -eq 0 -or $LASTEXITCODE -eq 4) {
+                            if ($LASTEXITCODE -eq 0 -or $LASTEXITCODE -eq 4 -or ($smartInfo -match "self-assessment test result:\\s+(PASSED|FAILED)")) {
                                 # Verify this is the right disk by checking model/serial
                                 $csmiOutput = $smartInfo | Out-String
                                 $smartSuccess = $true
@@ -4892,7 +4907,7 @@ def _get_disk_smart_structured(disk_index):
                     # If CSMI didn't work, try SAT passthrough as fallback
                     if (-not $smartSuccess) {
                         $smartInfo = & $smartctlPath -a -d sat $drivePath 2>&1
-                        if ($LASTEXITCODE -eq 0 -or $LASTEXITCODE -eq 4) {
+                        if ($LASTEXITCODE -eq 0 -or $LASTEXITCODE -eq 4 -or ($smartInfo -match "self-assessment test result:\\s+(PASSED|FAILED)")) {
                             $smartSuccess = $true
                         }
                     }
@@ -4901,7 +4916,7 @@ def _get_disk_smart_structured(disk_index):
                 if (-not $smartSuccess -and $isNVMe) {
                     # NVMe behind RST — try NVMe passthrough (works on some RST versions)
                     $smartInfo = & $smartctlPath -a -d nvme $drivePath 2>&1
-                    if ($LASTEXITCODE -eq 0 -or $LASTEXITCODE -eq 4) {
+                    if ($LASTEXITCODE -eq 0 -or $LASTEXITCODE -eq 4 -or ($smartInfo -match "self-assessment test result:\\s+(PASSED|FAILED)")) {
                         $smartSuccess = $true
                     }
                 }
@@ -4962,7 +4977,7 @@ def _get_disk_smart_structured(disk_index):
                 $smartInfo = & $smartctlPath -a -d $deviceType $drivePath 2>&1
 
                 # If that didn't work, try the other type
-                if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 4) {
+                if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 4 -and -not ($smartInfo -match "self-assessment test result:\\s+(PASSED|FAILED)")) {
                     $altType = if ($deviceType -eq "nvme") { "sat" } else { "nvme" }
                     $smartInfo = & $smartctlPath -a -d $altType $drivePath 2>&1
                 }
@@ -4972,7 +4987,13 @@ def _get_disk_smart_structured(disk_index):
                 }
             }
 
-            # Exit codes: 0=OK, 4=Some data unavailable (but drive may be healthy)
+            # A nonzero smartctl exit can report a failing drive rather than a
+            # failed query. Keep explicit self-assessment evidence in that case.
+            if ($smartInfo -match "self-assessment test result:\\s+(PASSED|FAILED)") {
+                $smartSuccess = $true
+            }
+
+            # Parse available SMART output, including explicit failure reports.
             if ($smartSuccess -and $smartInfo) {
 
                 # Parse comprehensive SMART attributes for diagnostics
@@ -5118,52 +5139,18 @@ def _get_disk_smart_structured(disk_index):
                         }
                     }
 
-                    # Calculate health percentage based on drive type
-                    $healthPercent = 100
+                    # Endurance is a vendor estimate, not a probability of failure.
+                    # Do not invent life percentages for HDDs or deduct age/heat.
+                    $healthPercent = $null
                     if ($percentageUsed -ne $null) {
-                        # NVMe drive - use percentage used as primary health indicator
-                        $healthPercent = 100 - $percentageUsed
-                        if ($percentageUsed -gt 90) { $healthPercent -= 20 }
-                        if ($percentageUsed -gt 95) { $healthPercent -= 30 }
-                    } else {
-                        # Traditional drive - use error counts for health calculation
-                        $penalties = 0
-                        if ($reallocatedSectors -and $reallocatedSectors -gt 0) {
-                            $penalties += [Math]::Min(50, $reallocatedSectors * 5)
-                        }
-                        if ($pendingSectors -and $pendingSectors -gt 0) {
-                            $penalties += [Math]::Min(40, $pendingSectors * 10)
-                        }
-                        if ($uncorrectableErrors -and $uncorrectableErrors -gt 0) {
-                            $penalties += [Math]::Min(50, $uncorrectableErrors * 20)
-                        }
-                        $healthPercent = [Math]::Max(0, 100 - $penalties)
+                        $healthPercent = [Math]::Max(0, 100 - $percentageUsed)
                     }
 
-                    # Apply additional penalties
-                    if ($powerOnHours -and $powerOnHours -gt 40000) {
-                        $agePenalty = [Math]::Min(20, ($powerOnHours - 40000) / 2000)
-                        $healthPercent -= $agePenalty
-                    }
-
-                    if ($temperature -and $temperature -gt 50) {
-                        $tempPenalty = [Math]::Min(15, ($temperature - 50) / 2)
-                        $healthPercent -= $tempPenalty
-                    }
-
-                    # Critical warning for NVMe drives
-                    if ($criticalWarning -and $criticalWarning -ne "00") {
-                        $healthPercent = [Math]::Max(0, $healthPercent - 50)
-                    }
-
-                    $healthPercent = [Math]::Max(0, [Math]::Round($healthPercent, 1))
-
-                    # Determine status
-                    if ($healthPercent -lt 30) {
+                    # Preserve the device's actual SMART self-assessment.
+                    $status = "Unknown"
+                    if ($smartInfo -match "self-assessment test result:\\s+FAILED") {
                         $status = "Bad"
-                    } elseif ($healthPercent -lt 70) {
-                        $status = "Caution"
-                    } else {
+                    } elseif ($smartInfo -match "self-assessment test result:\\s+PASSED") {
                         $status = "Good"
                     }
 
@@ -5318,13 +5305,15 @@ def _get_disk_smart_structured(disk_index):
             realloc = smart_data.get('reallocated_sectors', 0)
             
             # Determine appropriate TAG based on data quality
-            if status in ['Good', 'Caution', 'Bad'] and health:
-                # Valid SMART data with health percentage
+            if status in ['Good', 'Caution', 'Bad']:
+                # Valid status does not require a remaining-life percentage.
                 tag_status = 'SUCCESS'
                 log_level = logging.info
                 summary_parts = [f"{status}"]
-                if health:
-                    summary_parts.append(f"{health}% health")
+                if smart_data.get('percentage_used') is not None:
+                    summary_parts.append(f"{smart_data['percentage_used']}% endurance used")
+                elif health is not None:
+                    summary_parts.append(f"{health}% reported life/health indicator")
                 if media and media != 'Unknown':
                     summary_parts.append(media)
                 if hours:
@@ -5357,151 +5346,17 @@ def _get_disk_smart_structured(disk_index):
 
 
 def _interpret_smart_data(smart_data, drive_model, drive_size_gb):
-    """
-    Interpret SMART data and generate health score, issues, warnings, and recommendations
-    
-    Args:
-        smart_data: Dictionary with SMART attributes (status, health_percent, power_on_hours, temperature, etc.)
-        drive_model: Drive model name
-        drive_size_gb: Drive size in GB
-    
-    Returns:
-        Dictionary with interpretation: score, grade, recommendation, critical_issues, warnings
-    """
-    if not smart_data:
-        return {
-            'score': None,
-            'grade': 'N/A',
-            'recommendation': 'SMART data unavailable',
-            'critical_issues': [],
-            'warnings': []
-        }
-    
-    health_score = 100
-    critical_issues = []
-    warnings = []
-    
-    status = smart_data.get('status', 'Unknown')
-    health_percent = smart_data.get('health_percent')
-    power_on_hours = smart_data.get('power_on_hours')
-    temperature = smart_data.get('temperature')
-    media_type = smart_data.get('media_type', '')
-    reallocated_sectors = smart_data.get('reallocated_sectors')
-    pending_sectors = smart_data.get('pending_sectors')
-    uncorrectable_errors = smart_data.get('uncorrectable_errors')
-    data_source = smart_data.get('data_source', 'UNKNOWN')
-
-    # Base score from calculated health percentage (now from real SMART data)
-    if health_percent is not None:
-        health_score = health_percent  # Use the calculated percentage directly
-        if health_percent < 30:
-            critical_issues.append(f"❌ Drive health critically low: {health_percent}%")
-        elif health_percent < 70:
-            warnings.append(f"⚠️ Drive health declining: {health_percent}%")
-        elif health_percent < 85:
-            warnings.append(f"ℹ️ Drive showing wear: {health_percent}%")
-    else:
-        # Fallback to status-based scoring if no percentage available
-        if status == 'Bad':
-            health_score = 20
-            critical_issues.append("❌ Drive marked as UNHEALTHY by system")
-        elif status == 'Caution':
-            health_score = 70
-            warnings.append("⚠️ Drive showing WARNING status - monitor closely")
-        elif status == 'Good':
-            health_score = 95
-        else:
-            # No health percentage AND no recognizable status — SMART is unavailable
-            return {
-                'score': None,
-                'grade': 'N/A',
-                'recommendation': 'SMART data unavailable',
-                'critical_issues': [],
-                'warnings': []
-            }
-
-    # Add specific SMART attribute warnings (even though they're already factored into health_percent)
-    if reallocated_sectors and reallocated_sectors > 0:
-        if reallocated_sectors > 10:
-            critical_issues.append(f"❌ High reallocated sectors: {reallocated_sectors} - drive may fail soon")
-        else:
-            warnings.append(f"⚠️ Reallocated sectors detected: {reallocated_sectors}")
-
-    if pending_sectors and pending_sectors > 0:
-        critical_issues.append(f"❌ Pending sectors detected: {pending_sectors} - immediate backup recommended")
-
-    if uncorrectable_errors and uncorrectable_errors > 0:
-        critical_issues.append(f"❌ Uncorrectable read errors: {uncorrectable_errors} - data corruption risk")
-    
-    # Power-on hours analysis (if available)
-    if power_on_hours:
-        days = power_on_hours // 24
-        if power_on_hours > 50000:  # ~5.7 years
-            health_score -= 15
-            critical_issues.append(f"⛔ Extremely high runtime: {power_on_hours:,} hours ({days:,} days)")
-        elif power_on_hours > 30000:  # ~3.4 years
-            health_score -= 10
-            warnings.append(f"🕒 High runtime: {power_on_hours:,} hours ({days:,} days) - failure risk increasing")
-        elif power_on_hours > 20000:  # ~2.3 years
-            health_score -= 5
-            warnings.append(f"ℹ️ Moderate runtime: {power_on_hours:,} hours ({days:,} days)")
-    
-    # Temperature analysis (if available)
-    if temperature:
-        if temperature > 60:
-            health_score -= 10
-            critical_issues.append(f"🌡️ Running very hot: {temperature}°C - check cooling")
-        elif temperature > 50:
-            health_score -= 5
-            warnings.append(f"🌡️ Running warm: {temperature}°C - monitor temperature")
-    
-    # Media type considerations
-    if 'HDD' in media_type or 'Hard Disk Drive' in media_type:
-        # HDDs are more prone to failure than SSDs
-        if health_score < 70:
-            warnings.append("💾 Traditional HDD detected - consider SSD upgrade for reliability")
-    
-    # Ensure score stays in valid range
-    health_score = max(0, min(100, health_score))
-    
-    # Generate letter grade
-    if health_score >= 95:
-        grade = 'A+'
-    elif health_score >= 90:
-        grade = 'A'
-    elif health_score >= 85:
-        grade = 'B+'
-    elif health_score >= 80:
-        grade = 'B'
-    elif health_score >= 75:
-        grade = 'C+'
-    elif health_score >= 70:
-        grade = 'C'
-    elif health_score >= 60:
-        grade = 'D'
-    elif health_score >= 50:
-        grade = 'F'
-    else:
-        grade = 'F'
-    
-    # Generate recommendation
-    if data_source == 'ESTIMATED':
-        recommendation = f"⚠️ LIMITED ANALYSIS - Using estimated health ({health_score:.1f}%). Run as Administrator for detailed SMART data."
-    elif health_score < 50:
-        recommendation = "❌ IMMEDIATE REPLACEMENT REQUIRED - Data loss imminent. Backup data immediately."
-    elif health_score < 70:
-        recommendation = "⚠️ BACKUP DATA NOW - Failure likely within 6 months. Recommend replacement soon."
-    elif health_score < 85:
-        recommendation = "ℹ️ Monitor closely - Drive showing early wear indicators. Consider replacement within 12 months."
-    else:
-        recommendation = "✅ Drive healthy - No immediate concerns"
-    
+    """Compatibility shape backed by the same assessment as UI and reports."""
+    assessment = assess_smart_status(smart_data, drive_model)
+    data = smart_data or {}
+    severity = assessment['severity']
     return {
-        'score': health_score,
-        'grade': grade,
-        'recommendation': recommendation,
-        'critical_issues': critical_issues,
-        'warnings': warnings
+        'score': data.get('health_percent'),
+        'grade': assessment['label'],
+        'severity': severity,
+        'recommendation': assessment['recommendation'],
+        'critical_issues': assessment['issues'] if severity == 'CRITICAL' else [],
+        'warnings': assessment['issues'] if severity != 'CRITICAL' else [],
     }
 
 

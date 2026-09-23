@@ -84,7 +84,7 @@ class ReportFormatter:
             'System Overview':          '&#x1F5A5;',  # 🖥  desktop computer
             'Critical Issues':          '&#x1F6A8;',  # 🚨  rotating light
             'CPU':                      '&#x2699;',   # ⚙
-            'RAM':                      '&#x1F9E0;',  # 🧠
+            'Memory':                   '&#x1F9E0;',  # 🧠
             'GPU':                      '&#x1F3AE;',  # 🎮
             'Motherboard & BIOS':       '&#x1F4BB;',  # 💻
             'Storage':                  '&#x1F4BE;',  # 💾
@@ -587,7 +587,9 @@ class ReportFormatter:
                 smart_assessment = assess_smart_status(drive, model)
                 if smart_assessment['severity'] in ['WARN', 'CAUTION', 'CRITICAL']:
                     status_label = smart_assessment['label']
-                    if drive.get('health_percent'):
+                    if drive.get('percentage_used') is not None:
+                        issues.append(f"Storage Health: {model} — {status_label} ({drive['percentage_used']:g}% endurance used)")
+                    elif drive.get('health_percent'):
                         issues.append(f"Storage Health: {model} — {status_label} ({drive['health_percent']:.0f}% health)")
                     else:
                         issues.append(f"Storage Health: {model} — {status_label}")
@@ -783,7 +785,9 @@ class ReportFormatter:
                         status_desc = f"{status_label} SMART read"
                     else:
                         # For Caution/Critical, include health %
-                        if drive.get('health_percent'):
+                        if drive.get('percentage_used') is not None:
+                            status_desc = f"{status_label} ({drive['percentage_used']:g}% endurance used)"
+                        elif drive.get('health_percent'):
                             status_desc = f"{status_label} ({drive['health_percent']:.0f}% health)"
                         else:
                             status_desc = status_label
@@ -961,38 +965,32 @@ class ReportFormatter:
         return lines
 
     def _format_ram_section(self, specs):
-        """Format RAM section to match the UI RAM card."""
-        lines = ["<strong>RAM</strong>"]
+        """Keep uploads concise; module diagnostics remain available in the app."""
+        lines = ["<strong>Memory</strong>"]
 
         ram_raw = specs.get('RAM', 'Unknown')
         ram_details = specs.get('RAMDetails', [])
 
         if ram_raw == 'Test skipped':
-            lines.append("<strong>Memory:</strong> Test skipped")
+            lines.append("<strong>Total Memory:</strong> Test skipped")
             return lines
 
-        lines.append(f"<strong>Memory:</strong> {ram_raw}")
-
-        if ram_details:
-            slot_labels = self._build_ram_slot_labels(ram_details)
-            for module, slot in zip(ram_details, slot_labels):
-                cap = module.get('size_gb', 0)
-                speed = module.get('configured_speed', module.get('speed', 0))
-                manufacturer = module.get('manufacturer', 'Unknown')
-                part_number = module.get('part_number', '')
-                value = f"{cap}GB @ {speed}MHz - {manufacturer}"
-                if part_number and part_number != manufacturer:
-                    value += f" {part_number}"
-                lines.append(f"<strong>{slot}:</strong> {value}")
-
-        for obs in specs.get('RAMCompatibilityWarnings', []):
-            label = obs.get('label', '').rstrip(':')
-            value = obs.get('value', '')
-            message = obs.get('message', '')
-            if label and value:
-                lines.append(f"<strong>{label}:</strong> {value}")
-            elif message:
-                lines.append(message)
+        total = re.search(r'([\d.]+)\s*GB', ram_raw)
+        if total:
+            capacity = float(total.group(1))
+            try:
+                sizes = [float(module.get('size_gb', 0)) for module in ram_details]
+                if sizes and all(size > 0 for size in sizes) and sum(sizes) >= capacity:
+                    capacity = sum(sizes)
+            except (ValueError, TypeError):
+                pass
+            summary = f'{capacity:g} GB'
+            usage = re.search(r'([\d.]+% used, [\d.]+ GB available)', ram_raw)
+            if usage:
+                summary += ' - ' + usage.group(1)
+        else:
+            summary = ram_raw
+        lines.append(f"<strong>Total Memory:</strong> {summary}")
 
         return lines
 
@@ -1195,7 +1193,7 @@ class ReportFormatter:
         # Example: "63.93 GB DDR4 @ 3600MHz (4 modules) - 19.4% used, 51.5 GB available"
         if ram_raw == 'Test skipped':
             lines.append("<strong>RAM:</strong> Test skipped")
-        ram_match = re.search(r'([\d.]+)\s*GB\s+(DDR\d+)\s*@\s*([\d]+MHz)', ram_raw)
+        ram_match = re.search(r'([\d.]+)\s*GB\s+(?:(?:installed|usable)\s+)?(DDR\d+)\s*@\s*([\d]+MHz)', ram_raw)
         if ram_match:
             capacity = ram_match.group(1)
             type_speed = f"{ram_match.group(2)}-{ram_match.group(3).replace('MHz', '')}"
@@ -1354,7 +1352,7 @@ class ReportFormatter:
             # Classify by assessment label
             if smart_assessment['severity'] == 'OK':
                 healthy_drives.append(drive)
-            elif smart_assessment['label'] in ['Caution', 'Critical']:
+            elif smart_assessment['severity'] in ['WARN', 'CRITICAL'] or smart_assessment['label'] == 'Wear reported':
                 degraded_drives.append(drive)
             else:
                 # SMART unavailable / unknown / failed — can't assess
@@ -1365,7 +1363,7 @@ class ReportFormatter:
         if healthy_drives:
             summary_parts.append(f"{len(healthy_drives)} healthy")
         if degraded_drives:
-            summary_parts.append(f"{len(degraded_drives)} degraded")
+            summary_parts.append(f"{len(degraded_drives)} requiring review")
         if failed_smart_drives:
             summary_parts.append(f"{len(failed_smart_drives)} SMART unavailable")
 
@@ -1412,7 +1410,9 @@ class ReportFormatter:
 
             # Health status
             status_parts = [smart_assessment['label']]
-            if drive.get('health_percent') is not None:
+            if drive.get('percentage_used') is not None:
+                status_parts.append(f"{drive['percentage_used']:g}% endurance used")
+            elif drive.get('health_percent') is not None:
                 status_parts.append(f"{drive['health_percent']:.1f}% health")
             lines.append(f"<strong>Status:</strong> {' - '.join(status_parts)}")
 
@@ -1437,7 +1437,7 @@ class ReportFormatter:
                 lines.append(f"<strong>Temperature:</strong> {drive['temperature']}°C")
 
             if drive.get('percentage_used') is not None:
-                lines.append(f"<strong>Wear Level:</strong> {drive['percentage_used']}%")
+                lines.append(f"<strong>Endurance Used:</strong> {drive['percentage_used']}% (manufacturer estimate)")
 
             if drive.get('available_spare') is not None:
                 lines.append(f"<strong>Available Spare:</strong> {drive['available_spare']}%")

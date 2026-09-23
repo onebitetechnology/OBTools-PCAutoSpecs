@@ -774,15 +774,14 @@ class SystemInfoPanel(QWidget):
 
             # Health
             if health:
-                hp = health.get('health_percent')
-                interp = health.get('interpretation', {})
-                if hp is not None:
-                    score = interp.get('score', hp)
-                    grade = interp.get('grade', 'N/A')
-                    sec.add_info_row('Health', f"{score}/100 ({grade})")
-                elif health.get('status') == 'N/A':
-                    sec.add_info_row('Health', 'N/A (USB)',
-                                     color=COLORS['text_tertiary'])
+                from assessments import assess_smart_status
+                assessment = assess_smart_status(health)
+                sec.add_info_row('SMART Status', assessment['label'],
+                                 color=COLORS.get(assessment['color_category'], COLORS['text_secondary']))
+                if health.get('percentage_used') is None and health.get('health_percent') is not None:
+                    sec.add_info_row('Reported life / health', f"{health['health_percent']:g}% (vendor-specific)")
+                for issue in assessment['issues']:
+                    sec.add_info_row('SMART finding', issue, color=COLORS['warning'])
 
                 # SMART data
                 self._display_smart_rows(sec, health)
@@ -933,7 +932,7 @@ class SystemInfoPanel(QWidget):
 
         pu = health_info.get('percentage_used')
         if pu is not None:
-            _row('Wear Level', f"{pu}%")
+            _row('Endurance Used', f"{pu}% (manufacturer estimate)")
 
         avs = health_info.get('available_spare')
         if avs is not None:
