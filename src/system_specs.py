@@ -4881,7 +4881,7 @@ def _get_disk_smart_structured(disk_index):
             $usedCSMI = $false
 
             if ($busType -eq "RAID") {
-                # Intel RST (Rapid Storage Technology) detected.
+                # A RAID bus can hide the underlying transport and controller vendor.
                 # SATA drives behind RST: accessible via CSMI interface
                 # NVMe drives behind RST: smartctl cannot reach them (driver-level IOCTL block)
 
@@ -4889,18 +4889,27 @@ def _get_disk_smart_structured(disk_index):
                     # SATA behind RST — try CSMI scan to find the right port
                     $scanOutput = & $smartctlPath --scan 2>&1 | Out-String
                     if ($scanOutput -match "/dev/csmi\\d+,(\\d+)") {
-                        # Try each CSMI port found
+                        # Port order is unrelated to the Windows disk index.
+                        $targetSerial = ([string]$disk.SerialNumber).Trim()
+                        $matchedInfo = $null
                         $csmiPorts = [regex]::Matches($scanOutput, "/dev/(csmi\\d+,\\d+)")
                         foreach ($port in $csmiPorts) {
+                            if (-not $targetSerial -or $targetSerial -match '^(0+|unknown|none|n/a)$') { break }
                             $csmiPath = "/dev/$($port.Groups[1].Value)"
                             $smartInfo = & $smartctlPath -a -d ata $csmiPath 2>&1
                             if ($LASTEXITCODE -eq 0 -or $LASTEXITCODE -eq 4 -or ($smartInfo -match "self-assessment test result:\\s+(PASSED|FAILED)")) {
-                                # Verify this is the right disk by checking model/serial
-                                $csmiOutput = $smartInfo | Out-String
-                                $smartSuccess = $true
-                                $usedCSMI = $true
-                                break
+                                $candidate = [regex]::Match(($smartInfo | Out-String), '(?im)^\\s*Serial Number:\\s*([^\\r\\n]+)')
+                                if ($candidate.Success -and $candidate.Groups[1].Value.Trim() -eq $targetSerial) {
+                                    # Duplicate serials are ambiguous. Fall back to the indexed query.
+                                    if ($null -ne $matchedInfo) { $matchedInfo = $null; break }
+                                    $matchedInfo = $smartInfo
+                                }
                             }
+                        }
+                        if ($null -ne $matchedInfo) {
+                            $smartInfo = $matchedInfo
+                            $usedCSMI = $true
+                            $smartSuccess = $true
                         }
                     }
 
@@ -5184,7 +5193,8 @@ def _get_disk_smart_structured(disk_index):
 
                 Write-Output $output
             } else {
-                Write-Output "Error|0|Unknown|SMART_FAILED"
+                # A failed health query does not invalidate the Windows identity.
+                Write-Output "Error|0|Unknown|SMART_FAILED|MediaType:$mediaType|BusType:$busType"
             }
         } catch {
             Write-Output "Error|0|Unknown|EXCEPTION"

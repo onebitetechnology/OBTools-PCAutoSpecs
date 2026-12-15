@@ -67,6 +67,20 @@ class DriveIdentity:
     evidence_source: EvidenceSource
 
 
+# Only match identifiable model families or complete part numbers. Windows
+# may add a vendor prefix, OEM suffix or "SCSI Disk Device" under RAID.
+_NVME_MODEL = re.compile(
+    r'\b(?:WDC?\s+PC\s+SN(?:520|740|810)|KBG50ZNV(?:512G|1T02)|'
+    r'MICRON[ _]2450[ _]MTFDKBA512TFK|SSDPEKKF256G8L|MTFDHBA256TCK-1AS1AABHA|'
+    r'RBUSNS8154P3256GJ1|HFM512GD3JX016N|HFM256GDJTNI-82A0A|HFM128GD3GX013N|'
+    r'MZVLQ256HBJD-00BTW|MZVLW256HEHP-000L7|SAMSUNG\s+MZVLW256\s+SCSI DISK DEVICE)\b'
+)
+_SATA_SSD_MODEL = re.compile(
+    r'\b(?:WDS(?:250G|500G|100T|200T|400T)2B0A|WDBNCE0010PNC|SUV500240G|'
+    r'KSG60ZMV512G|ADATA\s+SU800)\b'
+)
+
+
 def classify_drive_identity(drive: Mapping[str, object]) -> DriveIdentity:
     """Interpret recorded evidence without using health or benchmark speed."""
     def upper(key):
@@ -74,7 +88,8 @@ def classify_drive_identity(drive: Mapping[str, object]) -> DriveIdentity:
         return '' if value in ('UNKNOWN', 'UNSPECIFIED', 'N/A', 'NONE') else value
 
     model = upper('model')
-    if any(marker in model for marker in ('MICROSOFT VIRTUAL', 'VMWARE', 'VBOX', 'VIRTUALBOX', 'VIRTUAL DISK')):
+    if any(marker in model for marker in ('MICROSOFT VIRTUAL', 'VMWARE', 'VBOX', 'VIRTUALBOX', 'VIRTUAL DISK',
+                                           'MICROSOFT STORAGE SPACE DEVICE')):
         return DriveIdentity('Virtual Disk', 'model')
     provenance = any(key in drive for key in ('smart_bus_type', 'smart_media_type', 'windows_bus_type', 'windows_media_type'))
     smart_bus, smart_media = upper('smart_bus_type'), upper('smart_media_type')
@@ -83,22 +98,39 @@ def classify_drive_identity(drive: Mapping[str, object]) -> DriveIdentity:
     for bus, source in ((smart_bus, 'smart'), (windows_bus, 'windows')):
         if bus == 'USB':
             return DriveIdentity('USB', source)
-    bus = smart_bus or windows_bus
-    if bus == 'NVME':
-        return DriveIdentity('NVMe SSD', 'smart' if smart_bus else 'windows')
+    # smart_bus_type on Windows can be Get-PhysicalDisk's controller
+    # transport. SCSI/RAID cannot rule out a more specific protocol.
+    raw = str(drive.get('full_smart_output') or '')
+    if re.search(r'^\s*NVMe Version:\s*\d', raw, re.I | re.M):
+        return DriveIdentity('NVMe SSD', 'smart')
+    if smart_bus == 'NVME' or (smart_bus != 'SATA' and windows_bus == 'NVME'):
+        return DriveIdentity('NVMe SSD', 'smart' if smart_bus == 'NVME' else 'windows')
+    sata = bool(re.search(r'^\s*SATA Version is:\s*SATA\b', raw, re.I | re.M))
+    bus = 'SATA' if sata or 'SATA' in (smart_bus, windows_bus) else ''
+
     def media_identity(media, source):
         if 'SSD' in media or 'SOLID STATE' in media:
             return DriveIdentity('SATA SSD' if bus == 'SATA' else 'SSD', source)
         if 'HDD' in media or media == 'HARD DISK' or media.startswith('HARD DISK ('):
             return DriveIdentity('HDD', source)
         return None
-    if result := media_identity(smart_media, 'smart'):
-        return result
+
+    if re.search(r'^\s*Rotation Rate:\s*[1-9]\d*\s+rpm\b', raw, re.I | re.M):
+        return DriveIdentity('HDD', 'smart')
+    if re.search(r'^\s*Rotation Rate:\s*Solid State Device\b', raw, re.I | re.M):
+        smart_media = 'SSD'
+    measured = media_identity(smart_media, 'smart')
+    if measured and measured.physical_type != 'SSD':
+        return measured
     if drive.get('smart_available_spare') is not None:
         return DriveIdentity('NVMe SSD', 'smart')
-    # Generic Fixed hard disk media is returned for SSDs too.
-    if any(marker in model for marker in ('NVME', 'NVM EXPRESS')):
+    # A generic SSD result still leaves the protocol unresolved.
+    if 'NVME' in model or 'NVM EXPRESS' in model or (not bus and _NVME_MODEL.search(model)):
         return DriveIdentity('NVMe SSD', 'model')
+    if _SATA_SSD_MODEL.search(model):
+        return DriveIdentity('SATA SSD', 'model')
+    if measured:
+        return measured
     if 'SSD' in model:
         return DriveIdentity('SATA SSD' if bus == 'SATA' else 'SSD', 'model')
     if result := media_identity(windows_media, 'windows'):

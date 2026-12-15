@@ -425,13 +425,12 @@ class ReportFormatter:
 
     def _classify_drive_type_from_line(self, line):
         upper = (line or '').upper()
-        if 'NVME' in upper or 'NVM EXPRESS' in upper:
-            return 'NVMe SSD'
-        if 'SSD' in upper:
-            return 'SATA SSD' if 'SATA' in upper else 'SSD'
-        if 'HDD' in upper:
-            return 'HDD'
-        return None
+        identity = classify_drive_identity({'model': upper})
+        if identity.physical_type == 'SSD' and 'SATA' in upper:
+            return 'SATA SSD'
+        if identity.physical_type != 'Unknown':
+            return identity.physical_type
+        return 'HDD' if 'HDD' in upper else None
 
     def _classify_drive_type_from_storage_health(self, storage_line, storage_health):
         storage_upper = (storage_line or '').upper()
@@ -528,7 +527,9 @@ class ReportFormatter:
     @staticmethod
     def _line_already_has_drive_type(line):
         upper = (line or '').upper()
-        return any(label in upper for label in ('NVME SSD', 'SATA SSD', 'USB', 'HDD'))
+        return upper.endswith(('(SSD)', '(VIRTUAL DISK)', '(UNKNOWN)')) or any(
+            label in upper for label in ('NVME SSD', 'SATA SSD', 'USB', 'HDD')
+        )
 
     # ────────────────────────────────────────────────────────────────────
     # RepairDesk note sections
@@ -1417,9 +1418,9 @@ class ReportFormatter:
             data_source = drive.get('data_source', '')
             if drive.get('rst'):
                 if 'WINDOWS_HEALTH' in data_source:
-                    lines.append("<strong>Note:</strong> NVMe behind Intel RST controller — SMART via Windows health API (limited detail)")
+                    lines.append("<strong>Note:</strong> RAID controller — Windows health data only (limited detail)")
                 elif 'CSMI' in data_source:
-                    lines.append("<strong>Note:</strong> SATA behind Intel RST controller — SMART via CSMI passthrough")
+                    lines.append("<strong>Note:</strong> RAID controller — SMART via CSMI passthrough")
 
             # Full SMART details — mirror everything the GUI shows
             if drive.get('power_on_hours'):
