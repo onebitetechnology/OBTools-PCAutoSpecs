@@ -1,0 +1,18 @@
+[
+  {
+    "tag_name": "v2.2.45-beta.58",
+    "name": "USB updater test",
+    "draft": false,
+    "prerelease": true,
+    "body": "One-time update test for Patch 14. Keep this USB connected through restart.",
+    "html_url": "https://github.com/onebitetechnology/OBTools-PCAutoSpecs/tree/usb-test/beta-58",
+    "assets": [
+      {
+        "name": "PCAutoSpec-portable.zip",
+        "size": 82683,
+        "digest": "sha256:6cd2ceaf21cc067ab86da27920cb142b93a6c0bba189bcb7502dd9a77a3e3ee6",
+        "browser_download_url": "https://raw.githubusercontent.com/onebitetechnology/OBTools-PCAutoSpecs/refs/heads/usb-test/beta-58/PCAutoSpec-portable.zip"
+      }
+    ]
+  }
+]
