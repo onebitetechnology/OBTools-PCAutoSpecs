@@ -217,3 +217,14 @@ def normalize_cpu_clocks(*, authoritative_base_mhz, authoritative_boost_mhz,
         return value / 1000 if isinstance(value, (float, int)) and math.isfinite(value) and value > 0 else None
     return CpuClockSummary(*(ghz(value) for value in
         (authoritative_base_mhz, authoritative_boost_mhz, current_mhz, wmi_max_mhz)))
+
+
+def drive_benchmark_summary(sample):
+    """Describe a cached sample without scoring it or inventing a read speed."""
+    write = sample.get('write_mb_s', sample.get('display_write_mb_s', 0))
+    if sample.get('cached_read_likely'):
+        return f"Read inconclusive (possible cache hit) — retest. Write {write:.0f} MB/s", "text_secondary"
+    read = sample.get('read_mb_s', sample.get('display_read_mb_s', 0))
+    performance = assess_drive_performance(read_mb_s=read, write_mb_s=write)
+    return (f"{read:.0f} MB/s read, {write:.0f} MB/s write ({performance.band} performance)",
+            performance.severity)

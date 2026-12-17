@@ -10,7 +10,7 @@ import json
 import logging
 
 APP_NAME = 'PC AutoSpec'
-APP_VERSION = '2.2.45-beta.56'
+APP_VERSION = '2.2.45-beta.59'
 
 # ---------------------------------------------------------------------------
 # Paths — everything lives next to the exe (portable)
@@ -24,6 +24,22 @@ def get_app_dir():
     if getattr(sys, 'frozen', False):
         return os.path.dirname(sys.executable)
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def is_usb_trial():
+    """The standalone test kit may run local scans without onboarding."""
+    return (not getattr(sys, 'frozen', False)
+            and os.path.isfile(os.path.join(get_app_dir(), 'USB-TEST.txt'))
+            and os.path.isfile(os.path.join(get_app_dir(), 'python', 'python312._pth')))
+
+
+def portable_updates_enabled():
+    """This marker follows the portable copy even if Windows reports a fixed disk."""
+    return os.path.isfile(os.path.join(get_app_dir(), 'portable-updates.enabled'))
+
+
+def updates_enabled():
+    return not is_usb_trial() or portable_updates_enabled()
 
 
 def get_settings_path():
@@ -81,6 +97,31 @@ DEFAULTS = {
 # Load / Save
 # ---------------------------------------------------------------------------
 
+HUB_MARKER = '.pcautospec-hub-required'
+
+
+def mark_hub_required(directory):
+    path = os.path.join(directory, HUB_MARKER)
+    if not os.path.isfile(path):
+        try:
+            with open(path, 'x', encoding='ascii') as marker:
+                marker.write('Staff Hub only\n')
+                marker.flush()
+                os.fsync(marker.fileno())
+        except FileExistsError:
+            if not os.path.isfile(path):
+                raise
+
+
+def _hub_only(settings):
+    settings.update(hub_required=True, auth_mode='staff_hub', api_key='')
+    for key in ('oauth_client_id', 'oauth_client_secret', 'oauth_access_token',
+                'oauth_refresh_token', 'oauth_token_expires_at'):
+        settings[key] = ''
+    settings['technicians'] = [dict(t, api_key='') for t in settings.get('technicians', [])
+                               if isinstance(t, dict)]
+
+
 def load_settings():
     """Load settings from disk, falling back to defaults for missing keys."""
     settings = dict(DEFAULTS)
@@ -92,6 +133,15 @@ def load_settings():
             settings.update(saved)
         except Exception as e:
             logging.warning(f"Could not load settings from {path}: {e}")
+
+    directory = get_app_dir()
+    if (settings.get('hub_required') or os.path.lexists(os.path.join(directory, HUB_MARKER))
+            or os.path.lexists(os.path.join(directory, 'pcautospec-device.json'))):
+        _hub_only(settings)
+        try:
+            mark_hub_required(directory)
+        except OSError:
+            logging.error('Cannot persist Staff Hub lock. Check USB write access.')
 
     # Migrate earlier OAuth defaults that pointed at the wrong base path.
     if settings.get('oauth_authorize_url') == 'https://api.repairdesk.co/v1/oauth2/authorize':
@@ -105,6 +155,9 @@ def save_settings(settings):
     """Persist settings to disk (next to the exe on USB)."""
     path = get_settings_path()
     try:
+        if settings.get('hub_required') or uses_staff_hub():
+            _hub_only(settings)
+            mark_hub_required(get_app_dir())
         with open(path, 'w', encoding='utf-8') as f:
             json.dump(settings, f, indent=2)
         logging.info(f"Settings saved to {path}")
@@ -116,8 +169,14 @@ def save_settings(settings):
 # Helpers
 # ---------------------------------------------------------------------------
 
+def uses_staff_hub():
+    return bool(load_settings().get('hub_required'))
+
+
 def is_configured():
     """True if the app has valid auth configured."""
+    if uses_staff_hub():
+        return True
     settings = load_settings()
     if settings.get('auth_mode', 'api_key') == 'oauth':
         return bool(settings.get('oauth_access_token', '').strip())
@@ -128,6 +187,8 @@ def is_first_run_setup_complete():
     """True when the initial setup fields required for a fresh install are present."""
     settings = load_settings()
     has_store = bool(settings.get('store_name', '').strip())
+    if uses_staff_hub():
+        return has_store
     if settings.get('auth_mode', 'api_key') == 'oauth':
         has_auth = bool(settings.get('oauth_access_token', '').strip())
     else:
@@ -154,7 +215,7 @@ def get_report_title():
 
 UPLOAD_SCOPE_OVERVIEW = 'overview'
 UPLOAD_SCOPE_FULL = 'full'
-DEFAULT_UPLOAD_SCOPE = UPLOAD_SCOPE_OVERVIEW
+DEFAULT_UPLOAD_SCOPE = UPLOAD_SCOPE_FULL
 
 UPLOAD_SCOPE_CHOICES = [
     (UPLOAD_SCOPE_OVERVIEW, 'Upload System Overview only'),
@@ -175,6 +236,7 @@ SCAN_CATEGORY_GROUPS = [
         ('battery',      'Battery'),
     ]),
     ('Diagnostics', [
+        ('internet_speed',  'Internet speed'),
         ('event_logs',      'Event Logs'),
         ('windows_update',  'Windows Update'),
         ('manufacturer_updates', 'Manufacturer Update Tools'),

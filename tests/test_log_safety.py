@@ -224,3 +224,9 @@ def test_setup_logging_installs_redaction_on_file_handler(tmp_path, monkeypatch)
         root.handlers = original_handlers
         for handler in installed_handlers:
             handler.close()
+
+
+@pytest.mark.parametrize('key', ['apiKey', 'api_key', 'usb_token', 'device_token', 'registration_token'])
+def test_patch8_upload_failure(key):
+    msg = f'429 Too Many Requests https://example.invalid/?{key}=private-value&offset=0'
+    assert redact_sensitive_text(msg) == msg.replace('private-value', '[REDACTED]')

@@ -19,3 +19,8 @@ venv/
 
 *.tmp
 *.bak
+
+# Per-installation Staff Hub credential
+pcautospec-device.json
+.pcautospec-hub-required
+.pcautospec-label.json

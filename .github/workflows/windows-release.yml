@@ -6,6 +6,7 @@ on:
     branches:
       - main
       - codex/beta-55-test-build
+      - codex/beta-59-technicians
     tags:
       - "v*"
 
@@ -54,15 +55,22 @@ jobs:
           }
           Compress-Archive -Path "dist\PCAutoSpec\*" -DestinationPath "release\PCAutoSpec-portable.zip"
 
+      - name: Build beta.59 USB update
+        if: github.ref_name == 'v2.2.45-beta.59' || github.ref_name == 'codex/beta-59-technicians'
+        run: python scripts/build_usb_update.py
+
       - name: Publish GitHub Release assets
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          body_path: beta59.md
+          fail_on_unmatched_files: true
           prerelease: ${{ contains(github.ref_name, '-beta') || contains(github.ref_name, '-rc') }}
           files: |
             release/PCAutoSpec-Setup.exe
             release/PCAutoSpec-portable.zip
+            release/PCAutoSpec-USB.zip
+            release/updater.py
 
       - name: Upload PyInstaller bundle
         uses: actions/upload-artifact@v4

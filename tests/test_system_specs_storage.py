@@ -33,3 +33,14 @@ def test_real_collection_and_overview(monkeypatch,model,bus,smart,expected,sourc
     overview = specs._get_storage_info(object(),drives)
     assert overview.count(f'({expected})') == 2
     assert 'Fixed hard disk media' not in overview
+
+
+def test_drive_mapping_timeout_cached_only_for_current_scan(monkeypatch):
+    calls = []
+    monkeypatch.setattr(specs, '_get_disk_drive_letters', lambda i: calls.append(i) or set())
+    cache = {}
+    for index in [0, 1, 0, 1]:
+        assert specs._scan_drive_letters(index, cache) == set()
+    assert calls == [0, 1]
+    specs._scan_drive_letters(1, {})
+    assert calls == [0, 1, 1]

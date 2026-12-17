@@ -621,51 +621,16 @@ def _get_event_log_summary():
         return "Check unavailable", "unknown"
 
 
-def _get_windows_update_status():
-    """Get Windows Update status"""
-    try:
-        ps_script = '''
-        try {
-            $UpdateSession = New-Object -ComObject Microsoft.Update.Session
-            $UpdateSearcher = $UpdateSession.CreateUpdateSearcher()
-            $SearchResult = $UpdateSearcher.Search("IsInstalled=0")
-            $PendingCount = $SearchResult.Updates.Count
-            
-            # Check last successful search time
-            $LastSearch = $UpdateSearcher.GetTotalHistoryCount()
-            
-            Write-Output "$PendingCount"
-        } catch {
-            Write-Output "ERROR"
-        }
-        '''
-        
-        result = subprocess.run(
-            [_POWERSHELL_EXE, "-NoProfile", "-Command", ps_script],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0
-        )
-        
-        if result.returncode == 0 and result.stdout.strip():
-            output = result.stdout.strip()
-            if output == "ERROR":
-                return "Unable to check", "unknown"
-
-            pending = int(output)
-            if pending == 0:
-                return "Up to date", "ok"
-            elif pending < 5:
-                s = '' if pending == 1 else 's'
-                return f"{pending} update{s} pending", "warning"
-            else:
-                return f"{pending} updates pending", "critical"
-
-        return "Unable to check", "unknown"
-    except Exception as e:
-        logging.debug(f"Failed to get Windows Update status: {e}")
-        return "Unable to check", "unknown"
+def windows_update_summary(result):
+    """Use the same scan result for the setup row and the detailed report."""
+    if result.get('status') == 'skipped':
+        return 'Test skipped', 'skipped'
+    count = result.get('available_updates_count')
+    if result.get('status') != 'ok' or count is None:
+        return 'Update count unavailable', 'unknown'
+    if count == 0:
+        return 'Up to date', 'ok'
+    return f"{count} update{'s' if count != 1 else ''} pending", 'critical' if count >= 5 else 'warning'
 
 
 def _get_defender_status():
@@ -882,7 +847,7 @@ def _get_boot_time():
         return "Check unavailable", "unknown"
 
 
-def get_system_specs(log_callback=None, progress_callback=None, spec_callback=None, skip_categories=None):
+def get_system_specs(log_callback=None, progress_callback=None, spec_callback=None, skip_categories=None, device_type="Auto", inventory=None, checkpoint=None):
     """
     Collect comprehensive system specifications
     Returns a dictionary with system information
@@ -895,7 +860,8 @@ def get_system_specs(log_callback=None, progress_callback=None, spec_callback=No
     specs = {}
 
     def log_message(message):
-        """Log message to both callback (GUI) and regular logging"""
+        if checkpoint:
+            checkpoint()
         logging.info(message)  # Always log to console/file
         if log_callback:
             log_callback(message)  # Also send to GUI if callback provided
@@ -903,7 +869,7 @@ def get_system_specs(log_callback=None, progress_callback=None, spec_callback=No
     system = platform.system()
     if system == "Windows":
         specs = _get_windows_specs(
-            log_callback, progress_callback, spec_callback, skip_categories=skip_categories)
+            log_callback, progress_callback, spec_callback, skip_categories=skip_categories, device_type=device_type, inventory=inventory, checkpoint=checkpoint)
     elif system == "Darwin":
         specs = _get_macos_specs(progress_callback)
     else:
@@ -912,23 +878,35 @@ def get_system_specs(log_callback=None, progress_callback=None, spec_callback=No
     return specs
 
 
-def _get_windows_specs(log_callback=None, progress_callback=None, spec_callback=None, skip_categories=None):
+def _get_windows_specs(log_callback=None, progress_callback=None, spec_callback=None, skip_categories=None, device_type="Auto", inventory=None, checkpoint=None):
     """Get Windows-specific system specifications using COM/WMI (pure Python)"""
     import re
 
     specs = {}
-    skip = skip_categories or set()
+    skip = set(skip_categories or ())
+    inventory = inventory or {}
+
+    def cached(field, read):
+        if checkpoint:
+            checkpoint()
+        return inventory[field] if field in inventory else read(com_wmi)
 
     def log_message(message):
-        """Log message to both callback (GUI) and regular logging"""
+        if checkpoint:
+            checkpoint()
         logging.info(message)  # Always log to console/file
         if log_callback:
             log_callback(message)  # Also send to GUI if callback provided
 
+    from inventory_prefetch import display_inventory
+    preview = display_inventory(inventory)
+
     def _emit_specs():
-        """Emit partial specs to GUI for live panel updates."""
+        if checkpoint:
+            checkpoint()
+        """Retain the setup preview until the corresponding scan value arrives."""
         if spec_callback:
-            spec_callback(specs)
+            spec_callback({**preview, **specs})
 
     # Capture runtime health before WMI inventory and stress diagnostics can
     # affect the CPU reading shown in the final report.
@@ -956,20 +934,23 @@ def _get_windows_specs(log_callback=None, progress_callback=None, spec_callback=
 
     # Operating System - Enhanced (with validation)
     log_message("Detecting OS...")
-    specs['OS'] = _get_os_info(com_wmi)
+    specs['OS'] = cached('OS', _get_os_info)
     if specs['OS']:
         log_message(f" {specs['OS']}\n")
 
     # Windows Details - Enhanced (validated)
-    specs['WindowsDetails'] = _get_windows_details(com_wmi)
+    specs['WindowsDetails'] = cached('WindowsDetails', _get_windows_details)
     _emit_specs()
 
     # System Identification - Type, Model, Serial (populates System Overview early)
     log_message("Identifying system...")
-    specs['SystemType'] = _get_system_type(com_wmi)
-    specs['LaptopModel'] = _get_laptop_model(com_wmi)
+    from scan_policy import device_policy
+    specs['SystemType'], excluded = device_policy(cached('SystemType', _get_system_type), device_type)
+    skip.update(excluded)
+    specs['_job_skip_cats'] = skip
+    specs['LaptopModel'] = cached('LaptopModel', _get_laptop_model)
     specs['DesktopType'] = _get_desktop_type(com_wmi, specs.get('SystemType', ''))
-    specs['SerialNumber'] = _get_serial_number(com_wmi)
+    specs['SerialNumber'] = cached('SerialNumber', _get_serial_number)
     specs['HPSpecific'] = _get_hp_specific_info()
 
     sys_id = specs.get('LaptopModel', '')
@@ -984,7 +965,7 @@ def _get_windows_specs(log_callback=None, progress_callback=None, spec_callback=
     cpu_name = ''
     # CPU - Basic inventory is always collected; skip only affects deeper diagnostics.
     log_message("Detecting CPU...")
-    specs['CPU'] = _get_cpu_info(com_wmi)
+    specs['CPU'] = cached('CPU', _get_cpu_info)
     if specs['CPU']:
         # Extract just the CPU name without clocks/cores for cleaner log
         import re
@@ -1000,8 +981,8 @@ def _get_windows_specs(log_callback=None, progress_callback=None, spec_callback=
 
     # RAM - Basic inventory is always collected; skip only affects deeper diagnostics.
     log_message("Detecting RAM...")
-    specs['RAM'] = _get_ram_info(com_wmi)
-    specs['RAMDetails'] = _get_ram_details(com_wmi)
+    specs['RAM'] = cached('RAM', _get_ram_info)
+    specs['RAMDetails'] = cached('RAMDetails', _get_ram_details)
     if specs['RAM']:
         # Extract total RAM size for log
         import re
@@ -1013,7 +994,7 @@ def _get_windows_specs(log_callback=None, progress_callback=None, spec_callback=
             log_message("\n")
 
     # RAM Slot Count - For empty slot detection and upsell opportunities
-    ram_slot_count = _get_ram_slot_count(com_wmi)
+    ram_slot_count = cached('RAMSlots', _get_ram_slot_count)
 
     # RAM Compatibility Analysis - Check for mismatches/issues
     if specs.get('RAMDetails'):
@@ -1029,7 +1010,7 @@ def _get_windows_specs(log_callback=None, progress_callback=None, spec_callback=
 
     # GPU - Basic inventory is always collected; skip only affects thermal/load diagnostics.
     log_message("Detecting GPU...")
-    specs['GPU'] = _get_gpu_info(com_wmi)
+    specs['GPU'] = cached('GPU', _get_gpu_info)
     if specs['GPU'] and specs['GPU'] != 'Unknown':
         # Extract GPU name without VRAM/driver for log
         import re
@@ -1052,7 +1033,7 @@ def _get_windows_specs(log_callback=None, progress_callback=None, spec_callback=
 
     # Motherboard / BIOS
     log_message("Detecting Motherboard...")
-    specs['Motherboard'] = _get_motherboard_info(com_wmi)
+    specs['Motherboard'] = cached('Motherboard', _get_motherboard_info)
     if specs['Motherboard']:
         log_message(f" {specs['Motherboard']}\n")
 
@@ -1078,11 +1059,13 @@ def _get_windows_specs(log_callback=None, progress_callback=None, spec_callback=
     _emit_specs()
 
     # Battery - Enhanced with health (validated)
-    specs['Battery'] = _get_battery_status(com_wmi)
+    specs['Battery'] = 'Test skipped' if 'battery' in skip else _get_battery_status(com_wmi)
 
     # Storage - Basic inventory is always collected; skip only affects SMART/bench tests.
     log_message("Detecting Storage...")
-    specs['Storage'] = _get_storage_info(com_wmi)
+    disk_letters = {}
+    specs['Storage'] = (_get_storage_info(com_wmi, letter_cache=disk_letters)
+                        if 'storage' in skip else cached('Storage', lambda _: _get_storage_info(None)))
     if specs['Storage']:
         drive_count = specs['Storage'].count('\n') + 1 if specs['Storage'] else 0
         log_message(f" {drive_count} drive(s)\n")
@@ -1098,8 +1081,11 @@ def _get_windows_specs(log_callback=None, progress_callback=None, spec_callback=
     _emit_specs()
 
     # Display Information - Basic inventory is always collected; skip only affects panel/webcam diagnostics.
-    log_message("Detecting Displays...")
-    specs['Display'], specs['DisplayDetails'] = _get_display_info(com_wmi)
+    if 'display' in excluded:
+        specs['Display'], specs['DisplayDetails'] = 'Test skipped', []
+    else:
+        log_message("Detecting Displays...")
+        specs['Display'], specs['DisplayDetails'] = _get_display_info(com_wmi)
     log_message(f" {len(specs['DisplayDetails'])} monitor(s)\n")
     for display in specs['DisplayDetails']:
         log_message(f"  {display['role']}: {display['name']} ({display['connection_type']})\n")
@@ -1107,7 +1093,7 @@ def _get_windows_specs(log_callback=None, progress_callback=None, spec_callback=
 
     # BIOS Information - Enhanced (validated) - returns (first_line, remaining_lines)
     log_message("Detecting BIOS...")
-    bios_first, bios_details = _get_bios_info(com_wmi)
+    bios_first, bios_details = cached('BIOSPair', _get_bios_info)
     specs['BIOS'] = bios_first
     specs['BIOSDetails'] = bios_details
     if bios_first:
@@ -1122,8 +1108,8 @@ def _get_windows_specs(log_callback=None, progress_callback=None, spec_callback=
         specs['StorageHealth'] = []
     else:
         log_message("Analyzing SMART data...")
-        specs['StorageHealth'] = _get_storage_health_structured(com_wmi)
-        specs['Storage'] = _get_storage_info(com_wmi, specs['StorageHealth'])
+        specs['StorageHealth'] = _get_storage_health_structured(com_wmi, disk_letters)
+        specs['Storage'] = _get_storage_info(com_wmi, specs['StorageHealth'], disk_letters)
     if specs['StorageHealth']:
         # Use the same evidence-based severity as GUI and report consumers.
         healthy_drives = [h for h in specs['StorageHealth'] 
@@ -1205,13 +1191,15 @@ def _get_windows_specs(log_callback=None, progress_callback=None, spec_callback=
     # Advanced Diagnostics
     log_message("Running diagnostics...")
     def _diag_or_skipped(category_key, getter):
+        if checkpoint:
+            checkpoint()
         if category_key in skip:
             return ('Test skipped', 'skipped')
         return getter()
 
     specs['AdvancedDiagnostics'] = {
         'EventLog': _diag_or_skipped('event_logs', _get_event_log_summary),
-        'WindowsUpdate': _diag_or_skipped('windows_update', _get_windows_update_status),
+        'WindowsUpdate': _diag_or_skipped('windows_update', lambda: ('Not checked', 'unknown')),
         'ManufacturerUpdates': _diag_or_skipped('manufacturer_updates', lambda: _get_manufacturer_update_tools_summary(com_wmi)),
         'Defender': _diag_or_skipped('defender', _get_defender_status),
         'StartupItems': _diag_or_skipped('startup_items', _get_startup_items),
@@ -3321,7 +3309,7 @@ def _get_battery_status(com_wmi):
         return "Not Installed"
 
 
-def _get_storage_info(com_wmi, storage_health=None):
+def _get_storage_info(com_wmi, storage_health=None, letter_cache=None):
     """Get storage information using psutil and COM/WMI - FIXED: No more duplication"""
     storage_details = []
     
@@ -3388,12 +3376,15 @@ def _get_storage_info(com_wmi, storage_health=None):
                             model = disk.Properties_("Model").Value or "Unknown"
                             media_type = disk.Properties_("MediaType").Value or "Unknown"
                             interface = disk.Properties_("InterfaceType").Value or "Unknown"
-                            bus_type = _get_disk_bus_type(disk_index)
                             health = next((d for d in (storage_health or []) if d.get('disk_index') == disk_index), None)
+                            if (ignored_drive_letter and letter_cache is not None
+                                    and ignored_drive_letter in letter_cache.get(disk_index, ())):
+                                continue
+                            bus_type = health.get('windows_bus_type') if health else _get_disk_bus_type(disk_index)
                             friendly_type = (health.get('physical_type') if health else None) or _classify_basic_drive_type(model, media_type, interface, bus_type)
                             
                             # Match the actual physical disk to all its logical volumes.
-                            disk_letters = health.get('drive_letters', []) if health else _get_disk_drive_letters(disk_index)
+                            disk_letters = health.get('drive_letters', []) if health else _scan_drive_letters(disk_index, letter_cache)
                             for drive_letter, drive_info in drive_info_map.items():
                                 if drive_letter in disk_letters:
                                     if 'model' not in drive_info:
@@ -3495,6 +3486,15 @@ def _should_ignore_running_app_drive():
     except Exception as e:
         logging.debug(f"Could not determine whether running app drive is removable: {e}")
         return False
+
+
+def _scan_drive_letters(index, cache):
+    """Reuse one result per physical disk, including a timeout, only for this scan."""
+    if cache is None:
+        return _get_disk_drive_letters(index)
+    if index not in cache:
+        cache[index] = _get_disk_drive_letters(index)
+    return cache[index]
 
 
 def _get_disk_drive_letters(disk_index):
@@ -3612,7 +3612,7 @@ def _get_network_info(com_wmi):
                                 if speed and 0 < speed < 500000000000:  # 500 Gbps realistic max
                                     speed_mbps = speed / 1000000
                                     if speed_mbps >= 1000:
-                                        adapter_info += f" ({speed_mbps/1000:.0f} Gbps)"
+                                        adapter_info += f" ({speed_mbps/1000:g} Gbps)"
                                     else:
                                         adapter_info += f" ({speed_mbps:.0f} Mbps)"
                             except (ValueError, TypeError, AttributeError):
@@ -3933,7 +3933,8 @@ def _get_system_health():
         # uses several samples so the report does not blame our own diagnostics.
         cpu_percent = _sample_baseline_cpu_percent()
         if cpu_percent is not None:
-            health_info.append(f"CPU Usage: {cpu_percent:.1f}% (pre-test baseline)")
+            context = 'startup sample — recheck at idle' if cpu_percent > 25 else 'startup sample'
+            health_info.append(f"CPU Usage: {cpu_percent:.1f}% ({context})")
         else:
             health_info.append("CPU Usage: unavailable")
         
@@ -4662,7 +4663,7 @@ def _get_storage_health(wmi_conn):
         return "Storage health information unavailable"
 
 
-def _get_storage_health_structured(com_wmi):
+def _get_storage_health_structured(com_wmi, letter_cache=None):
     """Get storage health with structured data and SMART interpretation for GUI display using COM/WMI"""
     drives = []
     
@@ -4683,8 +4684,8 @@ def _get_storage_health_structured(com_wmi):
                         if not model or not size or int(size) == 0:
                             continue
 
+                        disk_letters = _scan_drive_letters(disk_index, letter_cache)
                         if ignored_drive_letter:
-                            disk_letters = _get_disk_drive_letters(disk_index)
                             if ignored_drive_letter in disk_letters:
                                 logging.info(
                                     f"Ignoring running app USB disk in SMART/health scan: "
@@ -4722,7 +4723,7 @@ def _get_storage_health_structured(com_wmi):
                         }
                         drive_info['windows_media_type'] = drive_info['media_type']
                         drive_info['windows_bus_type'] = drive_info['bus_type']
-                        drive_info['drive_letters'] = _get_disk_drive_letters(disk_index)
+                        drive_info['drive_letters'] = sorted(disk_letters)
 
                         # USB drives - Skip SMART checking (unreliable for USB devices)
                         if drive_info['bus_type'] == 'USB':

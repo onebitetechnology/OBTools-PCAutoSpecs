@@ -30,7 +30,7 @@ import logging
 from pathlib import Path
 from datetime import datetime
 
-from PySide6.QtCore import Qt, QTimer, QLockFile
+from PySide6.QtCore import Qt, QTimer, QLockFile, QEvent, Signal
 from PySide6.QtGui import QPalette, QColor
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
@@ -40,12 +40,15 @@ from PySide6.QtWidgets import (
 
 from theme import COLORS, build_stylesheet
 from settings import (
-    APP_NAME, APP_VERSION, load_settings, is_configured, is_first_run_setup_complete,
-    get_app_dir, get_assets_dir, get_window_title, get_lhm_path,
-    get_active_api_key, DEFAULT_UPLOAD_SCOPE, UPLOAD_SCOPE_OVERVIEW, UPLOAD_SCOPE_FULL,
+    APP_NAME, APP_VERSION, load_settings, is_configured, is_first_run_setup_complete, is_usb_trial, updates_enabled,
+    get_app_dir, get_assets_dir, get_lhm_path,
+    DEFAULT_UPLOAD_SCOPE, UPLOAD_SCOPE_OVERVIEW, UPLOAD_SCOPE_FULL,
 )
 from log_safety import install_credential_filter
-from repairdesk_api import RepairDeskAPI
+import hub_registration
+from hub_registration import ticket_api
+from scan_policy import auto_upload_enabled, device_policy
+from uuid import uuid4
 from report_formatter import ReportFormatter
 from panels import SystemInfoPanel, ActivityLogPanel
 from dialogs import (
@@ -154,6 +157,8 @@ def acquire_single_instance_lock():
 class MainWindow(QMainWindow):
     """Top-level application window."""
 
+    registration_name_ready = Signal(str, str)
+
     def __init__(self, log_file=None):
         super().__init__()
         logging.info("Initializing AutoSpecUploaderGUI")
@@ -162,9 +167,18 @@ class MainWindow(QMainWindow):
         logging.debug("__init__: loading settings")
         self._settings = load_settings()
         logging.debug("__init__: init API")
-        self._api = RepairDeskAPI()
+        self._upload_active = False
+        self._auto_upload = False
+        self._device_type = "Auto"
         self._system_specs = {}
+        self._completed_scan_at = None
         self._gpu_worker = None
+        from pawnio_session import PawnSession
+        self._pawn_session = PawnSession()
+        self._inventory = None
+        self._inventory_timer = QTimer(self)
+        self._inventory_timer.timeout.connect(self._refresh_inventory)
+        self._inventory_count = -1
         self._lhm_process = None  # LibreHardwareMonitor subprocess
         self._lhm_launched = False
         self._lhm_wait_timer = None
@@ -174,6 +188,12 @@ class MainWindow(QMainWindow):
         self._lhm_retry_count = 0
         self._lhm_last_launch_attempt = 0.0
         self._scan_in_progress = False
+        self._cancel_prompt = None
+        self._cancelling = False
+        self._keyboard_dialog = None
+        self._stress_dialog = None
+        self._keyboard_result = None
+        self._specs_ready = False
         self._startup_update_check_worker = None
         self._startup_update_download_worker = None
         self._startup_update_info = None
@@ -182,26 +202,20 @@ class MainWindow(QMainWindow):
         self._dedicated_gpu_warning_shown = False
 
         # Job context — set by StartupDialog, carried into scan + report
-        self._job_tech_name     = self._settings.get('last_tech_name', '')
+        self._job_tech_name     = ''
         self._job_ticket_id     = ''
         self._job_ticket_info   = {}
-        self._job_report_type   = ''
         self._job_upload_scope  = DEFAULT_UPLOAD_SCOPE
         self._job_tech_notes    = ''
         self._job_skip_cats     = set()   # category keys to skip
         self._job_quick_upload  = False
 
-        self.setWindowTitle(get_window_title())
+        self.registration_name_ready.connect(self._accept_registration_name)
         self.resize(1500, 900)
         self.setMinimumSize(1300, 750)
 
-        # Window icon
         assets = Path(get_assets_dir())
-        for icon_name in ('icon.ico', 'icon.png'):
-            icon_path = assets / icon_name
-            if icon_path.exists():
-                self.setWindowIcon(QIcon(str(icon_path)))
-                break
+        self.setWindowIcon(_app_icon())
 
         # ── Central widget ────────────────────────────────────────
         central = QWidget()
@@ -231,7 +245,9 @@ class MainWindow(QMainWindow):
 
         title_col = QVBoxLayout()
         title_col.setSpacing(2)
-        title_lbl = QLabel(f"{APP_NAME}  —  v{APP_VERSION}")
+        self._title_label = title_lbl = QLabel()
+        title_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        self._show_registration_name(hub_registration.cached_label())
         title_lbl.setStyleSheet(
             f"color: {COLORS['header_text']}; font-size: 15px; "
             f"font-weight: bold;")
@@ -240,6 +256,8 @@ class MainWindow(QMainWindow):
         subtitle = QLabel("Automated PC diagnostics and RepairDesk upload")
         subtitle.setStyleSheet(
             f"color: {COLORS['text_secondary']}; font-size: 11px;")
+        subtitle.setTextFormat(Qt.TextFormat.PlainText)
+        self._subtitle = subtitle
         title_col.addWidget(subtitle)
         h_layout.addLayout(title_col)
 
@@ -286,6 +304,11 @@ class MainWindow(QMainWindow):
         self._status_bar = QStatusBar()
         self.setStatusBar(self._status_bar)
         self._status_bar.showMessage("Ready")
+        self._cancel_hint = QPushButton("Cancel scan  (Esc)")
+        self._cancel_hint.setObjectName("secondary")
+        self._cancel_hint.clicked.connect(self._ask_cancel_scan)
+        self._status_bar.addPermanentWidget(self._cancel_hint)
+        self._cancel_hint.hide()
 
         # ── Signal wiring ─────────────────────────────────────────
         self._info_panel.preview_requested.connect(self._on_preview)
@@ -298,23 +321,50 @@ class MainWindow(QMainWindow):
 
     # ── Deferred Startup ─────────────────────────────────────────
 
+    def _show_registration_name(self, label):
+        title = ' - '.join(part for part in ('PCAutoSpec', label, f'v{APP_VERSION}') if part)
+        self.setWindowTitle(title)
+        self._title_label.setText(title)
+        self._title_label.setToolTip(title)
+
+    def _accept_registration_name(self, identity, label):
+        if hub_registration.accept_label(identity, label):
+            self._show_registration_name(label)
+
     def _deferred_startup(self):
         """
         Run after the event loop starts and window is visible.
         Keeps __init__ clean so Qt doesn't crash on pre-show widget calls.
         """
         try:
-            self._start_startup_update_check()
-            self._start_lhm()
+            from inventory_prefetch import StartupInventory
+            self._inventory = StartupInventory()
+            self._inventory.start()
+            self._inventory_timer.start(200)
+            if not hub_registration.cached_label():
+                hub_registration.request_missing_label(self.registration_name_ready.emit)
+            if updates_enabled():
+                self._start_startup_update_check()
             self._ensure_wifi()
             self._show_startup_dialog()
-            if self._lhm_launched or self._is_lhm_web_server_available() or self._count_running_lhm_processes() > 0:
-                self._begin_lhm_sensor_wait()
-            else:
-                logging.info("LHM not launched — skipping temp sensor wait")
+
         except Exception as e:
             logging.error(f"Deferred startup error: {e}", exc_info=True)
             self._show_startup_dialog()
+
+    def _refresh_inventory(self):
+        # Qt runs this timer even in the modal Job Setup event loop. Never
+        # replace a finished report with partial data when setting up a new job.
+        if self._inventory is None or self._scan_in_progress or self._system_specs:
+            self._inventory_timer.stop()
+            return
+        values, done = self._inventory.snapshot()
+        if done:
+            self._inventory_timer.stop()
+            logging.info("Startup inventory completed with %d details", len(values))
+        if done or len(values) != self._inventory_count:
+            self._info_panel.show_inventory(values, done)
+            self._inventory_count = len(values)
 
     # ── WiFi Auto-Connect ─────────────────────────────────────────
 
@@ -407,13 +457,17 @@ class MainWindow(QMainWindow):
             return
 
         running_count = self._count_running_lhm_processes()
-        if running_count > 0:
+        if running_count is None or running_count > 0:
             logging.info(
                 f"LibreHardwareMonitor already running ({running_count} instance(s)) — "
                 "reusing existing process"
             )
             self._lhm_process = None
             self._lhm_launched = False
+            return
+
+        if not self._pawn_session.prepare(lhm_path):
+            self._log_panel.append("  PawnIO not available. Continuing without hardware temperature sensors.\n", 'warning')
             return
 
         # Write config first so web server is enabled when LHM launches
@@ -474,7 +528,7 @@ class MainWindow(QMainWindow):
             return count
         except Exception as e:
             logging.debug(f"Could not count running LHM processes: {e}")
-            return 0
+            return None
 
     def _stop_lhm(self):
         """Terminate LibreHardwareMonitor if we launched it."""
@@ -487,6 +541,7 @@ class MainWindow(QMainWindow):
                 logging.debug(f"LHM termination issue: {e}")
                 try:
                     self._lhm_process.kill()
+                    self._lhm_process.wait(timeout=3)
                 except Exception:
                     pass
             self._lhm_process = None
@@ -599,15 +654,7 @@ class MainWindow(QMainWindow):
             and now >= self._lhm_warning_deadline
         ):
             self._lhm_warning_shown = True
-            QMessageBox.warning(
-                self,
-                "Temperature Sensor Limited",
-                "LibreHardwareMonitor did not finish starting.\n\n"
-                "If a LibreHardwareMonitor or Pawn.io installer opened behind PC AutoSpec, "
-                "bring it forward and complete it. PC AutoSpec will keep retrying automatically "
-                "for a little while after that.\n\n"
-                "The scan can still continue, but CPU temperature under load may be unavailable."
-            )
+            self._status_bar.showMessage("Waiting for temperature sensors — scan will continue")
             return
 
         if self._lhm_wait_deadline and now < self._lhm_wait_deadline:
@@ -628,47 +675,49 @@ class MainWindow(QMainWindow):
         self._lhm_retry_count = 0
 
     def _show_startup_dialog(self):
-        """Show the job setup startup dialog, then begin scan."""
+        """Confirm a ticket for completed results or start a new collection."""
         try:
             self._startup_dialog_open = True
             dlg = StartupDialog(parent=self)
         except Exception as e:
             self._startup_dialog_open = False
             logging.error(f"StartupDialog failed to create: {e}", exc_info=True)
-            self._start_spec_collection()
+            self._auto_upload = False
+            QMessageBox.warning(self, "Job Setup", "Could not open Job Setup. Retry from the main window.")
             return
-        result = dlg.exec()
-        self._startup_dialog_open = False
+        try:
+            result = dlg.exec()
+        finally:
+            self._startup_dialog_open = False
+            dlg.deleteLater()
 
-        # Collect whatever was entered before deciding whether to scan.
-        self._job_tech_name   = dlg.tech_name   or self._job_tech_name
+        if result != StartupDialog.DialogCode.Accepted:
+            logging.info("Job setup dismissed — not starting a scan")
+            self._maybe_prompt_for_update()
+            return
+
+        self._job_tech_name   = dlg.tech_name
         self._job_ticket_id   = dlg.ticket_id
         self._job_ticket_info = dlg.ticket_info
-        self._job_report_type = dlg.report_type
         self._job_upload_scope = dlg.upload_scope
         self._job_tech_notes  = dlg.tech_notes
+        if dlg.reuse_results:
+            # Keep the scan ID, effective skips, device and duplicate-upload guard.
+            self._update_header_context()
+            self._auto_upload = False
+            if (self._completed_scan_at and self._system_specs and
+                    auto_upload_enabled(True, self._job_ticket_id, self._job_ticket_info)):
+                self._upload_confirmed_results()
+            else:
+                self._status_bar.showMessage("Unable to verify the scan or ticket. Reopen Job Setup.")
+            return
         self._job_skip_cats   = dlg.skip_categories
         self._job_quick_upload = dlg.quick_upload_requested
+        self._auto_upload = dlg.auto_upload
+        self._device_type = dlg.device_type
 
         # Update header subtitle to show tech + ticket if available
         self._update_header_context()
-        self._maybe_prompt_for_update()
-
-        if result != StartupDialog.Accepted:
-            if dlg.skip_scan_requested:
-                logging.info("Job setup skipped — not starting a scan")
-                self._system_specs = {}
-                self._info_panel.show_scan_skipped()
-                self._info_panel.set_button_enabled(False)
-                self._info_panel.set_button_text("Scan Summary / Upload")
-                self._status_bar.showMessage("Scan skipped — use Job Setup to start later")
-                self._log_panel.append(
-                    "  Scan skipped — use Job Setup to enter details and start later.\n",
-                    'warning')
-            else:
-                logging.info("Job setup dismissed — not starting a scan")
-            self._maybe_prompt_for_update()
-            return
 
         self._start_spec_collection()
 
@@ -679,21 +728,106 @@ class MainWindow(QMainWindow):
             parts.append(f"Tech: {self._job_tech_name}")
         if self._job_ticket_id:
             parts.append(f"Ticket: T-{self._job_ticket_id}")
-        if self._job_report_type:
-            short = "Initial Report" if "Initial" in self._job_report_type else "Final Report"
-            parts.append(short)
-        if parts:
-            # Find the subtitle label and update it
-            for child in self.findChildren(QLabel):
-                if child.text() == "Automated PC diagnostics and RepairDesk upload":
-                    child.setText("  ·  ".join(parts))
-                    break
+        self._subtitle.setText("  ·  ".join(parts) or "Automated PC diagnostics and RepairDesk upload")
+
+    def eventFilter(self, watched, event):
+        if (event.type() != QEvent.Type.KeyPress or event.key() != Qt.Key_Escape
+                or not isinstance(watched, QWidget)):
+            return False
+        window = watched.window()
+        if self._cancel_prompt is not None:
+            if window is self._cancel_prompt and not event.isAutoRepeat():
+                self._cancel_prompt.defaultButton().click()
+            return True
+        if window not in (self, self._keyboard_dialog, self._stress_dialog):
+            return False
+        if not event.isAutoRepeat() and not self._cancelling:
+            if self._keyboard_dialog is not None and window is self._keyboard_dialog:
+                # Esc is a required test key. Record it once before asking.
+                self._keyboard_dialog.keyPressEvent(event)
+            self._ask_cancel_scan()
+        return True
+
+    def _ask_cancel_scan(self):
+        if not self._scan_in_progress or self._cancelling or self._cancel_prompt:
+            return
+        from dialogs import scan_cancel_prompt
+        box, cancel = scan_cancel_prompt(self)
+        self._cancel_prompt = box
+        if self._keyboard_dialog is not None:
+            self._keyboard_dialog._idle.stop()
+        box.finished.connect(lambda _: self._cancel_decision(box, box.clickedButton() is cancel))
+        box.show()
+
+    def _cancel_decision(self, box, confirmed):
+        box.deleteLater()
+        if self._cancel_prompt is not box:
+            return
+        self._cancel_prompt = None
+        if not confirmed:
+            if self._keyboard_dialog is not None:
+                self._keyboard_dialog._idle.start()
+                self._keyboard_dialog.setFocus()
+            elif self._stress_dialog is not None:
+                self._stress_dialog.show()
+            self._finish_when_ready()
+            return
+        self._cancelling = True
+        self._auto_upload = self._job_quick_upload = False
+        self._spec_worker.cancel_scan()
+        self._cancel_hint.hide()
+        self._finish_lhm_sensor_wait()
+        self._on_stress_finished()
+        if self._keyboard_dialog is not None:
+            self._keyboard_dialog.reject()
+        if self._gpu_worker:
+            self._gpu_worker.stop()
+            self._gpu_worker = None
+        self._status_bar.showMessage("Cancelling scan — waiting for the current check to stop…")
+        self._info_panel.set_button_text("Stopping scan…")
+        QTimer.singleShot(0, self._wait_for_cancel)
+
+    def _wait_for_cancel(self):
+        # Never destroy a running QThread or start another scan over its work.
+        if self._spec_worker.isRunning():
+            QTimer.singleShot(75, self._wait_for_cancel)
+            return
+        self._end_scan()
+        self._cancelling = False
+        self._keyboard_result = None
+        self._specs_ready = False
+        self._system_specs = {}
+        self._info_panel.show_scan_skipped("Scan cancelled")
+        self._info_panel.set_button_enabled(False)
+        self._info_panel.set_button_text("Scan Summary / Upload")
+        self._info_panel.set_job_button_enabled(True)
+        self._status_bar.showMessage("Scan cancelled — open Job Setup to start again")
+        self._log_panel.append("  Scan cancelled. Nothing uploaded.\n", 'warning')
+
+    def _end_scan(self):
+        self._scan_in_progress = False
+        QApplication.instance().removeEventFilter(self)
+        self._cancel_hint.hide()
+        if self._cancel_prompt is not None:
+            box, self._cancel_prompt = self._cancel_prompt, None
+            box.reject()
 
     def _start_spec_collection(self):
         logging.info("Starting system specifications collection")
+        self._inventory_timer.stop()
+        self._completed_scan_at = None
         self._scan_in_progress = True
+        self._keyboard_result = None
+        self._specs_ready = False
+        self._job_skip_cats.update(device_policy(self._device_type)[1])
+        self._scan_id = str(uuid4())
+        self._uploaded_ticket = None
         self._dedicated_gpu_warning_shown = False
         self._info_panel.set_job_button_enabled(False)
+        if not self._job_quick_upload and not self._lhm_launched:
+            self._start_lhm()
+            if self._lhm_launched:
+                self._begin_lhm_sensor_wait()
         if self._gpu_worker:
             self._gpu_worker.stop()
             self._gpu_worker = None
@@ -708,38 +842,60 @@ class MainWindow(QMainWindow):
             self._info_panel.set_button_text("⏳ Scanning...")
         self._info_panel.spinner.start()
 
+        inventory = self._inventory.take() if self._inventory else {}
+        self._inventory = None
+        if inventory:
+            self._log_panel.append(f"  Reusing {len(inventory)} hardware details collected during setup.\n", 'info')
         self._spec_worker = SpecCollectorWorker(
-            skip_categories=self._job_skip_cats,
+            skip_categories=self._job_skip_cats, device_type=self._device_type, inventory=inventory,
             quick_mode=(self._job_quick_upload and self._job_upload_scope == UPLOAD_SCOPE_OVERVIEW),
         )
         self._spec_worker.progress.connect(
             self._info_panel.spinner.set_phase)
         self._spec_worker.log_message.connect(self._on_log_message)
-        self._spec_worker.spec_update.connect(
-            self._info_panel.update_from_specs)
+        self._spec_worker.spec_update.connect(self._on_partial_specs)
         self._spec_worker.finished.connect(self._on_specs_collected)
         self._spec_worker.error.connect(self._on_specs_error)
         self._spec_worker.stress_test_started.connect(self._on_stress_started)
         self._spec_worker.stress_test_temp.connect(self._on_stress_temp)
         self._spec_worker.stress_test_finished.connect(self._on_stress_finished)
+        self._cancel_hint.show()
+        QApplication.instance().installEventFilter(self)
         self._spec_worker.start()
+        if not self._job_quick_upload and 'keyboard' not in self._job_skip_cats:
+            self._run_keyboard_test_workflow()
+
+    def _on_partial_specs(self, specs):
+        if self._scan_in_progress and not self._cancelling and self.sender() is self._spec_worker:
+            self._info_panel.update_from_specs(specs)
 
     def _on_stress_started(self):
         """Show the stress test progress dialog."""
+        if self._cancelling or not self._scan_in_progress:
+            return
         self._stress_dialog = StressTestDialog(duration_sec=20, ramp_sec=60, parent=self)
         self._stress_dialog.cancel_requested.connect(self._cancel_stress_test)
-        self._stress_dialog.show()
+        # A second modal window would intercept the technician's keystrokes.
+        if self._keyboard_dialog is not None:
+            self._keyboard_dialog.set_scan_status("CPU stress test running", stress=True)
+        elif self._cancel_prompt is None:
+            self._stress_dialog.show()
 
     def _on_stress_temp(self, temp_c: float):
         """Forward live temp sample to the dialog."""
         if hasattr(self, '_stress_dialog') and self._stress_dialog:
             self._stress_dialog.update_temp(temp_c)
+            if self._keyboard_dialog is not None:
+                self._keyboard_dialog.set_scan_status(f"CPU stress test · {temp_c:.0f}°C", stress=True)
 
     def _on_stress_finished(self):
         """Close the stress test dialog."""
         if hasattr(self, '_stress_dialog') and self._stress_dialog:
             self._stress_dialog.finish()
+            self._stress_dialog.deleteLater()
             self._stress_dialog = None
+            if self._keyboard_dialog is not None:
+                self._keyboard_dialog.set_scan_status("Diagnostics running")
 
     def _cancel_stress_test(self):
         """Request cancellation of the active CPU stress test."""
@@ -761,12 +917,14 @@ class MainWindow(QMainWindow):
             self._info_panel.spinner.set_phase(stripped)
 
     def _on_specs_collected(self, specs):
-        self._scan_in_progress = False
-        self._info_panel.set_job_button_enabled(True)
+        if self._cancelling or not self._scan_in_progress or self._specs_ready:
+            return
+        self._on_stress_finished()
+        self._specs_ready = True
+        self._job_skip_cats.update(specs.get('_job_skip_cats', ()))
         self._system_specs = specs
         self._info_panel.spinner.stop()
         self._info_panel.update_from_specs(specs)
-        self._info_panel.set_button_enabled(True)
         self._info_panel.set_button_text("Scan Summary / Upload")
         self._log_panel.append(
             "  \u2713 System specifications collected successfully\n\n",
@@ -783,23 +941,34 @@ class MainWindow(QMainWindow):
             gpu_name = m.group(1).strip() if m else gpu_full
             self._start_gpu_monitor(gpu_name)
 
-        if 'keyboard' not in self._job_skip_cats and not self._job_quick_upload:
-            self._status_bar.showMessage("Scan complete — waiting for keyboard test")
-            self._log_panel.append(
-                "  Keyboard Test selected — waiting for technician input...\n",
-                'info'
-            )
-            QTimer.singleShot(150, self._run_keyboard_test_workflow)
-            return
+        if self._keyboard_dialog is not None:
+            self._status_bar.showMessage("Waiting for keyboard test")
+            self._keyboard_dialog.set_scan_status("Other checks complete")
+        self._finish_when_ready()
 
+    def _finish_when_ready(self):
+        # Both completion signals run on the GUI thread, in either order.
+        if (self._cancelling or self._cancel_prompt is not None or not self._scan_in_progress
+                or not self._specs_ready or self._keyboard_dialog is not None):
+            return
+        if self._keyboard_result is not None:
+            self._apply_keyboard_test_result(self._keyboard_result)
         self._finalize_scan_ready_state()
 
     def _finalize_scan_ready_state(self):
-        specs = self._system_specs
+        self._end_scan()
+        if not self._job_quick_upload and self._system_specs:
+            self._completed_scan_at = datetime.now().strftime("%H:%M:%S")
+        self._info_panel.set_job_button_enabled(True)
+        self._info_panel.set_button_enabled(True)
         self._show_dedicated_gpu_stress_warning_if_needed()
 
         if self._job_quick_upload and self._job_upload_scope == UPLOAD_SCOPE_OVERVIEW and self._job_ticket_id:
-            QTimer.singleShot(350, self._quick_upload_system_overview)
+            self._quick_upload_system_overview()
+            return
+        elif auto_upload_enabled(self._auto_upload, self._job_ticket_id, self._job_ticket_info):
+            self._upload_confirmed_results()
+            return
         else:
             specs_with_context = self._build_specs_with_context()
             try:
@@ -900,15 +1069,34 @@ class MainWindow(QMainWindow):
             default=QMessageBox.StandardButton.Ok,
         )
         box.setIcon(QMessageBox.Icon.Warning)
-        box.exec()
+        box.setWindowModality(Qt.WindowModality.NonModal)
+        self._gpu_notice = box
+        box.show()
+        QTimer.singleShot(15000, box.close)
 
     def _run_keyboard_test_workflow(self):
         dlg = KeyboardTestDialog(parent=self)
-        dlg.exec()
+        self._keyboard_dialog = dlg
+        dlg.set_scan_status("Diagnostics running")
+        dlg.cancel_stress_requested.connect(self._cancel_stress_test)
+        dlg.finished.connect(self._finish_keyboard)
+        dlg.open()
 
-        result = dlg.result_data or {'status': 'skipped', 'summary': 'Test skipped'}
-        self._apply_keyboard_test_result(result)
-        self._finalize_scan_ready_state()
+    def _finish_keyboard(self, _code):
+        dlg = self._keyboard_dialog
+        if dlg is None:
+            return
+        self._keyboard_dialog = None
+        dlg.deleteLater()
+        if self._cancelling or not self._scan_in_progress:
+            return
+        # The collector replaces the specs dictionary when it finishes.
+        self._keyboard_result = dlg.result_data or {'status': 'skipped', 'summary': 'Test skipped'}
+        if self._stress_dialog is not None:
+            self._stress_dialog.show()
+        if not self._specs_ready:
+            self._status_bar.showMessage("Keyboard test closed — diagnostics continuing")
+        self._finish_when_ready()
 
     def rerun_keyboard_test_from_details(self):
         self._log_panel.append("  Re-running Keyboard Test from details view...\n", 'muted')
@@ -940,7 +1128,7 @@ class MainWindow(QMainWindow):
         if status == 'ok':
             self._log_panel.append("  Keyboard Test complete — all required keys registered\n", 'success')
         elif status == 'skipped':
-            self._log_panel.append("  Keyboard Test skipped by technician\n", 'warning')
+            self._log_panel.append(f"  Keyboard Test: {summary}\n", 'warning')
         else:
             self._log_panel.append(f"  Keyboard Test result: {summary}\n", 'warning')
 
@@ -1002,7 +1190,13 @@ class MainWindow(QMainWindow):
         self._info_panel.update_from_specs(self._system_specs)
 
     def _on_specs_error(self, error_msg):
-        self._scan_in_progress = False
+        if self._cancelling or not self._scan_in_progress:
+            return
+        self._end_scan()
+        self._on_stress_finished()
+        if self._keyboard_dialog is not None:
+            self._keyboard_dialog.reject()
+        self._keyboard_result = None
         self._info_panel.set_job_button_enabled(True)
         self._info_panel.spinner.stop()
         self._info_panel.set_button_enabled(False)
@@ -1033,19 +1227,29 @@ class MainWindow(QMainWindow):
         specs_with_context = dict(self._system_specs)
         specs_with_context['_job_tech_name'] = self._job_tech_name
         specs_with_context['_job_ticket_id'] = self._job_ticket_id
-        specs_with_context['_job_report_type'] = self._job_report_type
         specs_with_context['_job_tech_notes'] = self._job_tech_notes
         specs_with_context['_job_skip_cats'] = self._job_skip_cats
         return specs_with_context
 
+    def _upload_confirmed_results(self):
+        try:
+            note = ReportFormatter().format_diagnostic_note(
+                self._build_specs_with_context(), upload_mode=UPLOAD_SCOPE_FULL)
+            self._begin_upload(self._job_ticket_id, note, already_confirmed=True)
+        except Exception:
+            self._status_bar.showMessage("Automatic upload unavailable — review the scan to retry")
+            self._log_panel.append("  Automatic upload could not start. Review the report.\n", 'error')
+
     def _begin_upload(self, ticket_id, note_html, already_confirmed=False):
-        # Refresh API — use tech's own API key if configured
-        _upload_key, _upload_source = get_active_api_key(self._job_tech_name)
-        self._api = RepairDeskAPI(api_key=_upload_key)
-        if _upload_source != 'global':
-            logging.info(f"Upload using API key for tech: {_upload_source}")
-        else:
-            logging.info("Upload using global API key")
+        if self._upload_active:
+            return
+        if self._uploaded_ticket == ticket_id:
+            self._status_bar.showMessage("Already uploaded — edit the existing note in RepairDesk")
+            return
+        confirmed = self._job_ticket_info if already_confirmed else None
+        self._api = ticket_api(self._job_tech_name, self._scan_id, bool((confirmed or {}).get('target')))
+        self._upload_active = True
+        self._info_panel.set_job_button_enabled(False)
 
         self._current_ticket_id = ticket_id
         self._info_panel.set_button_enabled(False)
@@ -1055,7 +1259,7 @@ class MainWindow(QMainWindow):
 
         self._upload_worker = UploadWorker(
             self._api, ticket_id, note_html,
-            skip_confirmation=already_confirmed)
+            skip_confirmation=already_confirmed, confirmed_ticket=confirmed)
         self._upload_worker.progress.connect(self._on_upload_progress)
         self._upload_worker.finished.connect(self._on_upload_finished)
         self._upload_worker.confirm_customer.connect(self._on_confirm_customer)
@@ -1170,6 +1374,7 @@ class MainWindow(QMainWindow):
         # No-parent QMessageBox — avoids inheriting the dark app stylesheet on Windows
         _box = QMessageBox()
         _box.setWindowTitle("Confirm Upload")
+        _box.setTextFormat(Qt.TextFormat.PlainText)
         _box.setText(msg)
         _box.setWindowModality(Qt.WindowModality.ApplicationModal)
         geo = self.geometry()
@@ -1203,8 +1408,11 @@ class MainWindow(QMainWindow):
         self._log_panel.append(f"  {message}\n", tag or None)
 
     def _on_upload_finished(self, success, message):
+        self._upload_active = False
+        self._info_panel.set_job_button_enabled(True)
         self._info_panel.set_button_enabled(True)
         if success:
+            self._uploaded_ticket = self._current_ticket_id
             ticket_display = f"T-{self._current_ticket_id}"
             self._log_panel.append(
                 f"  \u2713 Diagnostic note added to ticket {ticket_display}\n\n",
@@ -1213,7 +1421,7 @@ class MainWindow(QMainWindow):
                 f"Upload complete \u2014 ticket {ticket_display}")
             if self._job_quick_upload and self._job_upload_scope == UPLOAD_SCOPE_OVERVIEW:
                 self._handle_quick_upload_complete(ticket_display)
-            else:
+            elif not self._auto_upload:
                 QMessageBox.information(
                     self, "Upload Complete",
                     f"Diagnostic note successfully added to "
@@ -1300,10 +1508,12 @@ class MainWindow(QMainWindow):
         if self._startup_dialog_open:
             QTimer.singleShot(1500, self._maybe_prompt_for_update)
             return
-        if self._scan_in_progress:
+        if self._scan_in_progress or self._upload_active:
             QTimer.singleShot(1500, self._maybe_prompt_for_update)
             return
 
+        if not (self._startup_update_info.get('downloaded') or self._startup_update_info.get('download_url')):
+            return
         self._startup_update_prompt_shown = True
 
         if self._startup_update_info.get('downloaded') and (
@@ -1378,6 +1588,9 @@ class MainWindow(QMainWindow):
         self._log_panel.append(f"  Update download failed: {message}\n", 'error')
 
     def _prompt_install_ready_update(self):
+        if self._scan_in_progress or self._upload_active or self._startup_dialog_open:
+            QTimer.singleShot(1500, self._prompt_install_ready_update)
+            return
         package_path = self._startup_update_info.get('package_path') if self._startup_update_info else None
         if not package_path and self._startup_update_info:
             package_path = self._startup_update_info.get('installer_path')
@@ -1420,7 +1633,7 @@ class MainWindow(QMainWindow):
             return
 
         try:
-            launch_pending_update(package_path)
+            launch_pending_update(package_path, expected_sha256=self._startup_update_info.get('sha256'))
         except Exception as e:
             logging.error(f"Could not launch downloaded update: {e}", exc_info=True)
             QMessageBox.critical(
@@ -1432,32 +1645,55 @@ class MainWindow(QMainWindow):
 
         app = QApplication.instance()
         if app:
+            self._cleanup_sensors()
             app.setProperty("pcautospec_update_in_progress", True)
             app.quit()
 
     def _open_settings(self):
         dlg = SettingsDialog(self._settings, self)
         if dlg.exec() == SettingsDialog.Accepted and dlg.saved_settings:
-            self._settings = dlg.saved_settings
-            self._api = RepairDeskAPI()
+            self._settings = load_settings()
+
+        self._show_registration_name(hub_registration.cached_label())
 
     def _open_job_setup(self):
         """Re-open the Job Setup dialog when the app is idle."""
-        if self._scan_in_progress:
-            self._status_bar.showMessage("Scan already running")
+        if self._scan_in_progress or self._upload_active:
+            self._status_bar.showMessage("Scan or upload already running")
             return
+        if self._inventory is None and not self._completed_scan_at:
+            from inventory_prefetch import StartupInventory
+            self._inventory = StartupInventory()
+            self._inventory.start()
         self._show_startup_dialog()
 
     # ── Cleanup ───────────────────────────────────────────────────
 
     def closeEvent(self, event):
+        if any(w is not None and w.isRunning() for w in
+               (self._startup_update_check_worker, self._startup_update_download_worker)):
+            event.ignore()
+            self._status_bar.showMessage("Please wait for the update check or download to finish")
+            return
+        if self._upload_active or self._scan_in_progress:
+            event.ignore()
+            self._status_bar.showMessage("Please wait for the scan or upload to finish before closing")
+            return
         logging.info("Window close event triggered")
         if self._gpu_worker:
             self._gpu_worker.stop()
             logging.info("GPU monitoring thread stopped")
-        self._stop_lhm()
-
+        self._cleanup_sensors()
         event.accept()
+
+    def _cleanup_sensors(self):
+        if self._lhm_wait_timer:
+            self._lhm_wait_timer.stop()
+        self._stop_lhm()
+        warning = self._pawn_session.cleanup(lambda: self._count_running_lhm_processes() != 0)
+        if warning:
+            logging.warning(warning)
+            QMessageBox.warning(self, "PawnIO cleanup", warning)
         logging.info("Application closed")
 
     def _prompt_eject(self):
@@ -1578,11 +1814,70 @@ def main():
     sys.exit(exit_code)
 
 
+def _app_icon():
+    assets = Path(get_assets_dir())
+    icon = QIcon(str(assets / 'icon.ico'))
+    if icon.pixmap(32, 32).isNull():
+        icon = QIcon(str(assets / 'icon.png'))
+    return icon
+
+
+def _set_windows_app_id():
+    # Set shell identity before Qt creates windows for the Python-hosted USB app.
+    import ctypes
+    try:
+        set_id = ctypes.WinDLL('shell32').SetCurrentProcessExplicitAppUserModelID
+        set_id.argtypes = [ctypes.c_wchar_p]
+        set_id.restype = ctypes.c_long
+        identity = 'OneBiteTechnology.PCAutoSpec'
+        if Path(sys.executable).name.lower() == 'pcautospecui.exe':
+            from windows_taskbar import USB_ID
+            identity = USB_ID
+        result = set_id(identity)
+        logging.info('Taskbar identity %s, host %s', identity, Path(sys.executable).name)
+        if result:
+            logging.warning("Windows taskbar identity returned %s", result)
+    except (AttributeError, OSError):
+        logging.warning("Windows taskbar identity unavailable", exc_info=True)
+
+
+def _apply_windows_icons(window, user32):
+    import ctypes
+    from ctypes import wintypes
+    load = user32.LoadImageW
+    load.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT,
+                     ctypes.c_int, ctypes.c_int, wintypes.UINT]
+    load.restype = wintypes.HANDLE
+    send = user32.SendMessageW
+    send.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    send.restype = ctypes.c_ssize_t
+    destroy = user32.DestroyIcon
+    destroy.argtypes = [wintypes.HICON]
+    destroy.restype = wintypes.BOOL
+    path = str(Path(get_assets_dir()) / 'icon.ico')
+    hwnd = int(window.winId())
+    # Keep our handles alive for the window lifetime. Qt owns its original icons.
+    for kind, metric in ((0, 49), (1, 11)):  # ICON_SMALL / ICON_BIG
+        size = user32.GetSystemMetrics(metric)
+        handle = load(None, path, 1, size, size, 0x10)  # IMAGE_ICON, LR_LOADFROMFILE
+        if not handle:
+            logging.warning("Could not load native window icon at %s px", size)
+            continue
+        window.destroyed.connect(lambda *_, icon=handle: destroy(icon))
+        send(hwnd, 0x0080, kind, handle)  # WM_SETICON
+        if send(hwnd, 0x007F, kind, 0) != handle:  # WM_GETICON
+            logging.warning("Windows did not confirm window icon at %s px", size)
+        else:
+            logging.info("Windows confirmed PCAutoSpec window icon at %s px", size)
+
+
 def _run_application(app_start, log_file):
 
     # Session header
     logging.info("=" * 70)
     logging.info(f"=== {APP_NAME} v{APP_VERSION} ===")
+    if is_usb_trial():
+        logging.info("USB build: beta.59 (updates enabled: %s)", updates_enabled())
 
     if hasattr(sys, '_MEIPASS'):
         logging.info("Running Mode: Bundled executable (PyInstaller)")
@@ -1605,12 +1900,11 @@ def _run_application(app_start, log_file):
     logging.info(f"Python: {sys.version.split()[0]}")
     logging.info("=" * 70)
 
-    # Create Qt application
-    app = QApplication(sys.argv)
-    app.setWindowIcon(QIcon(str(Path(get_assets_dir()) / 'icon.ico')))
     if sys.platform == 'win32':
-        import ctypes
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('OneBiteTechnology.PCAutoSpec')
+        _set_windows_app_id()
+    app = QApplication(sys.argv)
+    app.setApplicationName(APP_NAME)
+    app.setWindowIcon(_app_icon())
     app.setStyleSheet(build_stylesheet())
 
     if not acquire_single_instance_lock():
@@ -1624,7 +1918,7 @@ def _run_application(app_start, log_file):
         sys.exit(0)
 
     # First use — require initial setup before loading the main window
-    if not is_first_run_setup_complete():
+    if not is_usb_trial() and not is_first_run_setup_complete():
         welcome = WelcomeDialog()
         if welcome.exec() != WelcomeDialog.Accepted:
             logging.info("First-use setup cancelled by user")
@@ -1637,13 +1931,27 @@ def _run_application(app_start, log_file):
         QMessageBox.critical(None, "Startup Error",
             f"AutoSpec failed to start:\n\n{e}\n\nCheck the log file for details.")
         sys.exit(1)
-    window.showMaximized()
+    # Attach the native icons before the first taskbar button is created.
+    if sys.platform == 'win32':
+        import ctypes
+        try:
+            _apply_windows_icons(window, ctypes.WinDLL('user32'))
+        except (OSError, AttributeError, ctypes.ArgumentError):
+            logging.warning("Using Qt window icon only", exc_info=True)
 
+    if sys.platform == 'win32' and is_usb_trial():
+        from windows_taskbar import set_taskbar
+        set_taskbar(window, get_app_dir())
+        app.aboutToQuit.connect(lambda: set_taskbar(window, get_app_dir(), clear=True))
+    window.showMaximized()
     init_elapsed = (datetime.now() - app_start).total_seconds()
     logging.info(f"Application initialized in {init_elapsed:.2f} seconds, "
                  f"starting main loop")
 
-    exit_code = app.exec()
+    try:
+        exit_code = app.exec()
+    finally:
+        window._cleanup_sensors()
 
     runtime = (datetime.now() - app_start).total_seconds()
     logging.info(f"Application main loop exited after "

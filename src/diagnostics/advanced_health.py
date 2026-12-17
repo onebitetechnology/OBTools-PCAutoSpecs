@@ -13,6 +13,7 @@ All functions fail gracefully with status: "unavailable" if checks cannot be per
 """
 
 import subprocess
+from diagnostics.internet_speed import collect_internet_speed, speed_rows, speed_route
 from diagnostics.thermal_summary import summarize_cpu_temperature
 from diagnostics.check_summary import CheckRecord, normalize_check_outcome, summarize_check_records
 from dataclasses import asdict
@@ -41,7 +42,8 @@ _WMI_MODULE = None
 
 def _can_auto_install_vendor_deps() -> bool:
     """Allow one-time pip installs only when running from source, not a frozen app."""
-    return not getattr(_sys, 'frozen', False)
+    from settings import is_usb_trial
+    return not getattr(_sys, 'frozen', False) and not is_usb_trial()
 
 
 def _import_wmi():
@@ -304,6 +306,15 @@ def collect_windows_update_health() -> Dict[str, Any]:
         dict with status, last_update, failed_count, pending_reboot
     """
     try:
+        # Leave headroom for subprocess startup and cleanup inside the 30s watchdog.
+        deadline = time.monotonic() + 26
+
+        def query(script, limit=5):
+            remaining = deadline - time.monotonic()
+            if remaining < 1:
+                return None
+            return _run_powershell_json(script, timeout=min(remaining, limit))
+
         # 1. Last installed update
         ps_last_update = r"""
         $ErrorActionPreference = 'SilentlyContinue'
@@ -319,7 +330,7 @@ def collect_windows_update_health() -> Dict[str, Any]:
         }
         """
         
-        last_update = _run_powershell_json(ps_last_update)
+        last_update = query(ps_last_update)
         
         # 2. Failed updates in last 30 days
         ps_failed_updates = r"""
@@ -335,8 +346,8 @@ def collect_windows_update_health() -> Dict[str, Any]:
         @{ Count = if($failures) { $failures.Count } else { 0 } } | ConvertTo-Json
         """
         
-        failures = _run_powershell_json(ps_failed_updates)
-        failed_count = failures.get("Count", 0) if failures else 0
+        failures = query(ps_failed_updates)
+        failed_count = failures.get("Count") if failures else None
         
         # 3. Pending reboot check
         ps_pending_reboot = r"""
@@ -365,16 +376,17 @@ def collect_windows_update_health() -> Dict[str, Any]:
         @{ PendingReboot = $pending } | ConvertTo-Json
         """
         
-        reboot_check = _run_powershell_json(ps_pending_reboot)
-        pending_reboot = reboot_check.get("PendingReboot", False) if reboot_check else False
+        reboot_check = query(ps_pending_reboot)
+        pending_reboot = reboot_check.get("PendingReboot") if reboot_check else None
         
         # 4. Available optional / driver updates
         ps_available_updates = r"""
-        $ErrorActionPreference = 'SilentlyContinue'
+        $ErrorActionPreference = 'Stop'
         try {
             $session = New-Object -ComObject Microsoft.Update.Session
             $searcher = $session.CreateUpdateSearcher()
             $result = $searcher.Search("IsInstalled=0 and IsHidden=0")
+            if ($result.ResultCode -ne 2) { throw "Incomplete update search" }
             $updates = @($result.Updates)
 
             $driverTitles = @()
@@ -410,7 +422,8 @@ def collect_windows_update_health() -> Dict[str, Any]:
         }
         """
 
-        available_updates = _run_powershell_json(ps_available_updates, timeout=35)
+        available_updates = query(ps_available_updates, 20)
+        complete = isinstance(available_updates, dict) and available_updates.get('AvailableCount') is not None
         driver_titles = (available_updates or {}).get("DriverTitles", []) or []
         optional_titles = (available_updates or {}).get("OptionalTitles", []) or []
         if isinstance(driver_titles, str):
@@ -419,17 +432,18 @@ def collect_windows_update_health() -> Dict[str, Any]:
             optional_titles = [optional_titles]
 
         return {
-            "status": "ok",
+            "status": "ok" if complete else "unavailable",
+            "reason": "" if complete else "Pending update search failed or exceeded the scan budget",
             "last_update": {
                 "hotfix_id": last_update.get("HotFixID", "Unknown"),
                 "description": last_update.get("Description", "Unknown"),
                 "installed_on": last_update.get("InstalledOn", "Unknown")
             } if last_update else None,
-            "failed_updates_last_30_days": int(failed_count),
+            "failed_updates_last_30_days": int(failed_count) if failed_count is not None else None,
             "pending_reboot": pending_reboot,
-            "available_updates_count": int((available_updates or {}).get("AvailableCount", 0) or 0),
-            "driver_updates_count": int((available_updates or {}).get("DriverCount", 0) or 0),
-            "optional_updates_count": int((available_updates or {}).get("OptionalCount", 0) or 0),
+            "available_updates_count": int(available_updates.get("AvailableCount", 0)) if complete else None,
+            "driver_updates_count": int(available_updates.get("DriverCount", 0)) if complete else None,
+            "optional_updates_count": int(available_updates.get("OptionalCount", 0)) if complete else None,
             "driver_update_titles": driver_titles,
             "optional_update_titles": optional_titles,
         }
@@ -1098,7 +1112,7 @@ def collect_gpu_temp_under_load(
         ramp_sec: int = 15,
         log_callback=None,
         temp_callback=None,
-        finished_callback=None) -> Dict[str, Any]:
+        finished_callback=None, scan_cancelled=None) -> Dict[str, Any]:
     """
     Stress the GPU using OpenCL (works on both NVIDIA and AMD).
     Requires pyopencl to be installed in vendor/.
@@ -1215,6 +1229,9 @@ def collect_gpu_temp_under_load(
             # Ramp: 1 kernel call at start, up to 8 at full ramp
             iterations = max(1, int(8 * elapsed / ramp_sec))
             for _ in range(iterations):
+                if scan_cancelled and scan_cancelled():
+                    queue.finish()
+                    return {"status": "cancelled"}
                 program.matrix_stress(
                     queue, (N, N), None,
                     A_buf, B_buf, C_buf, np.int32(N))
@@ -1243,6 +1260,9 @@ def collect_gpu_temp_under_load(
         while time.monotonic() - start < duration_sec:
             # Keep GPU pegged
             for _ in range(8):
+                if scan_cancelled and scan_cancelled():
+                    queue.finish()
+                    return {"status": "cancelled"}
                 program.matrix_stress(
                     queue, (N, N), None,
                     A_buf, B_buf, C_buf, np.int32(N))
@@ -1683,26 +1703,19 @@ def collect_disk_speed_test(path: str = "C:\\", test_size_mb: int = 256) -> Dict
         write_speed = _mb_per_sec(test_size_mb * 1024 * 1024, write_time)
         read_speed = _mb_per_sec(read_bytes, read_time)
 
-        # Windows file cache can make slow HDDs appear wildly fast on the read
-        # pass immediately after the write. When the read result is implausibly
-        # higher than the sustained write speed, prefer a conservative displayed
-        # read speed so the UI/report does not mislabel the drive class.
+        # Keep the actual sample. Never derive read throughput from write speed.
         cached_read_likely = (
             write_speed > 0
             and write_speed < 350
             and read_speed > max(write_speed * 2.25, 450)
         )
-        display_read_speed = read_speed
-        if cached_read_likely:
-            display_read_speed = min(read_speed, max(write_speed * 1.15, write_speed + 20))
-
         return {
             "status": "ok",
             "test_size_mb": test_size_mb,
             "write_mb_s": round(write_speed, 1),
             "read_mb_s": round(read_speed, 1),
             "display_write_mb_s": round(write_speed, 1),
-            "display_read_mb_s": round(display_read_speed, 1),
+            "display_read_mb_s": round(read_speed, 1),
             "cached_read_likely": cached_read_likely,
             "path": path,
             "write_time_sec": round(write_time, 2),
@@ -1995,6 +2008,78 @@ def collect_boot_time() -> Dict[str, Any]:
 # 8. WIFI DIAGNOSTICS
 # ============================================================================
 
+def _ethernet_rate(value):
+    try:
+        bps = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not 0 < bps < 10**15:  # Includes neither zero nor Windows' unknown UINT64_MAX.
+        return None
+    return f'{bps / 1e9:g} Gbps' if bps >= 1e9 else f'{bps / 1e6:g} Mbps'
+
+
+def collect_ethernet_info():
+    """Check physical Ethernet carrier and negotiated rates independently of routing."""
+    data = _run_powershell_json(r"""
+        $ErrorActionPreference = 'Stop'
+        $ports = @(Get-CimInstance -Namespace root\StandardCimv2 -ClassName MSFT_NetAdapter |
+            Select-Object Name,InterfaceDescription,InterfaceType,HardwareInterface,Virtual,Hidden,
+                InterfaceAdminStatus,MediaConnectState,ReceiveLinkSpeed,TransmitLinkSpeed)
+        ConvertTo-Json -InputObject $ports -Compress
+    """, timeout=8)
+    if not isinstance(data, list):
+        return {'status': 'unavailable'}
+    ports = []
+    for nic in data:
+        # IANA ifType 6 = ethernetCsmacd. Adapter names can be localized or renamed.
+        if (nic.get('InterfaceType') != 6 or not nic.get('HardwareInterface')
+                or nic.get('Virtual') or nic.get('Hidden')):
+            continue
+        state = nic.get('MediaConnectState')
+        port = {'interface': nic.get('Name'), 'name': nic.get('InterfaceDescription') or 'Ethernet', 'state': 'Unknown'}
+        if nic.get('InterfaceAdminStatus') == 2:
+            port['state'] = 'Disabled'
+        elif state == 2:
+            port['state'] = 'Disconnected'
+        elif state == 1:
+            port.update(state='Connected', rx=_ethernet_rate(nic.get('ReceiveLinkSpeed')),
+                        tx=_ethernet_rate(nic.get('TransmitLinkSpeed')))
+        ports.append(port)
+    if not ports:
+        return {'status': 'no_adapter'}
+    connected = any(p['state'] == 'Connected' for p in ports)
+    return {'status': 'ok' if connected else 'unavailable', 'ports': ports,
+            'reason': '' if connected else ', '.join(sorted({p['state'] for p in ports}))}
+
+
+def ethernet_rows(result):
+    if not result or result.get('status') == 'skipped':
+        return []
+    if not result.get('ports'):
+        detail = 'No adapter detected' if result.get('status') == 'no_adapter' else 'Unavailable'
+        return [('Ethernet', detail)]
+    rows = []
+    for port in result['ports']:
+        rows.append(('Ethernet adapter', port['name']))
+        rows.append(('Ethernet link', port['state']))
+        if port['state'] == 'Connected':
+            rx, tx = port.get('rx'), port.get('tx')
+            speed = (rx or 'Unavailable') if rx == tx else (
+                f"RX {rx or 'Unavailable'} / TX {tx or 'Unavailable'}")
+            rows.append(('Ethernet link speed', speed))
+    return rows
+
+
+def wifi_link_snapshot(wifi):
+    """Windows reports association rates, not measured internet throughput."""
+    rates = []
+    for field, direction in (('rx_rate_mbps', 'RX'), ('tx_rate_mbps', 'TX')):
+        value = wifi.get(field)
+        if isinstance(value, (int, float)) and value > 0:
+            rates.append(f"{direction} {value:g} Mbps")
+    return " / ".join(rates)
+
+
 def collect_wifi_info() -> Dict[str, Any]:
     """
     Collect WiFi adapter diagnostics via netsh wlan show interfaces.
@@ -2014,8 +2099,7 @@ def collect_wifi_info() -> Dict[str, Any]:
             creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0
         )
 
-        output = result.stdout
-        logging.debug(f"WiFi netsh output (first 500 chars): {repr(output[:500])}")
+        output = result.stdout.replace("\r\n", "\n")
 
         # Windows 11 can block WLAN details behind the Location permission.
         if 'location permission' in output.lower():
@@ -2039,15 +2123,30 @@ def collect_wifi_info() -> Dict[str, Any]:
             m = re.search(pattern, text, re.IGNORECASE | re.MULTILINE)
             return m.group(1).strip() if m else default
 
-        state         = _extract(r'^\s+State\s*:\s*(.+)$', output, 'unknown')
-        adapter_name  = _extract(r'^\s+Description\s*:\s*(.+)$', output)
-        ssid          = _extract(r'^\s+SSID\s*:\s*(.+)$', output)
-        radio_type    = _extract(r'^\s+Radio type\s*:\s*(.+)$', output)
-        signal_str    = _extract(r'^\s+Signal\s*:\s*(\d+)%', output)
-        rx_rate_str   = _extract(r'^\s+Receive rate \(Mbps\)\s*:\s*([\d.]+)', output)
-        tx_rate_str   = _extract(r'^\s+Transmit rate \(Mbps\)\s*:\s*([\d.]+)', output)
-        channel_str   = _extract(r'^\s+Channel\s*:\s*(\d+)', output)
-        auth          = _extract(r'^\s+Authentication\s*:\s*(.+)$', output)
+        # Keep fields from a single interface. A disconnected adapter may
+        # appear first, and a connected one may not supply both rates.
+        interfaces = re.split(r'(?im)(?=^[ \t]*Name[ \t]*:)', output)
+        interfaces = [part for part in interfaces if re.search(r'(?im)^[ \t]*State[ \t]*:', part)]
+        output = next((part for part in interfaces
+                       if re.search(r'(?im)^[ \t]*State[ \t]*:[ \t]*connected\s*$', part)),
+                      interfaces[0] if interfaces else output)
+
+        def field(name):
+            return _extract(r'^[ \t]*' + re.escape(name) + r'[ \t]*:[ \t]*([^\r\n]+)$', output)
+
+        def rate(direction):
+            raw = field(direction + ' rate (Mbps)')
+            if raw and re.fullmatch(r'[0-9]+(?:[.,][0-9]+)?', raw):
+                return float(raw.replace(',', '.'))
+            return None
+
+        state = field('State')
+        adapter_name = field('Description')
+        ssid = field('SSID')
+        radio_type = field('Radio type')
+        signal_str = _extract(r'^[ \t]*Signal[ \t]*:[ \t]*(\d+)%', output)
+        channel_str = _extract(r'^[ \t]*Channel[ \t]*:[ \t]*(\d+)', output)
+        auth = field('Authentication')
 
         # Not connected
         if state and state.lower() != 'connected':
@@ -2060,12 +2159,11 @@ def collect_wifi_info() -> Dict[str, Any]:
             }
         elif not state:
             logging.warning("WiFi: could not parse state from netsh output [TAG:WIFI parse_error]")
-            logging.debug(f"Full netsh output: {repr(output)}")
             return {'status': 'unavailable', 'reason': 'Could not parse WiFi state from netsh output'}
 
         signal   = int(signal_str)   if signal_str   else None
-        rx_rate  = float(rx_rate_str) if rx_rate_str  else None
-        tx_rate  = float(tx_rate_str) if tx_rate_str  else None
+        rx_rate  = rate('Receive')
+        tx_rate  = rate('Transmit')
         channel  = int(channel_str)  if channel_str  else None
 
         # Map radio type to friendly WiFi generation label
@@ -2080,6 +2178,7 @@ def collect_wifi_info() -> Dict[str, Any]:
         result_data = {
             'status':       'ok',
             'adapter_name': adapter_name,
+            'interface': field('Name'),
             'ssid':         ssid,
             'radio_type':   radio_type,
             'wifi_gen':     wifi_gen,
@@ -2275,7 +2374,9 @@ ADVANCED_CHECK_REGISTRY = {
     'device_manager': 'Device Manager errors',
     'power_plan': 'Active power plan',
     'boot_time': 'Boot time',
+    'ethernet': 'Ethernet link',
     'wifi': 'WiFi diagnostics',
+    'internet_speed': 'Internet speed (Cloudflare)',
     'webcam': 'Webcam',
     'disk_speed': 'Drive speed',
     'cpu_load_temp': 'CPU temperature under load',
@@ -2289,7 +2390,7 @@ def collect_advanced_health_summary(
         stress_temp_callback=None,
         stress_finished_callback=None,
         stress_cancel_requested_callback=None,
-        skip_categories=None) -> Dict[str, Any]:
+        skip_categories=None, scan_cancelled=None) -> Dict[str, Any]:
     """
     Collect extended system health checks.
 
@@ -2323,7 +2424,9 @@ def collect_advanced_health_summary(
         ('device_manager', collect_device_manager_errors, 20),
         ('power_plan', collect_active_power_plan, 10),
         ('boot_time', collect_boot_time, 15),
+        ('ethernet', collect_ethernet_info, 10),
         ('wifi', collect_wifi_info, 15),
+        ('internet_speed', collect_internet_speed, 23),
         ('webcam', collect_webcam_info, 20),
     ]]
 
@@ -2335,13 +2438,15 @@ def collect_advanced_health_summary(
         'device_manager': 'device_manager',
         'power_plan': 'power_boot',
         'boot_time': 'power_boot',
+        'ethernet': 'network',
         'wifi': 'network',
+        'internet_speed': 'network',
         'webcam': 'display',
     }
     filtered_checks = []
     for key, label, func, timeout in checks:
         category_key = skip_map.get(key)
-        if category_key and category_key in skip:
+        if (category_key and category_key in skip) or (key == 'internet_speed' and key in skip):
             results[key] = {'status': 'skipped'}
             _log(f"  {label}: skipped\n")
             continue
@@ -2354,8 +2459,18 @@ def collect_advanced_health_summary(
         results['temperatures'] = {'status': 'skipped'}
 
     for key, label, func, timeout in checks:
+        if scan_cancelled and scan_cancelled():
+            return {}
+        if key == 'internet_speed' and scan_cancelled:
+            func = lambda: collect_internet_speed(scan_cancelled=scan_cancelled)
         _log(f"  Checking {label}...")
         results[key] = _run_with_timeout(func, timeout, label)
+        if key == 'internet_speed':
+            _log(f"  Internet test connection: {speed_route(results)}\n")
+        if key in ('ethernet', 'internet_speed'):
+            render = ethernet_rows if key == 'ethernet' else speed_rows
+            for name, value in render(results[key]):
+                _log(f"  {name}: {value}\n")
 
     temps_result = results.get('temperatures')
     if isinstance(temps_result, dict) and temps_result.get('status') == 'ok':
@@ -2367,6 +2482,8 @@ def collect_advanced_health_summary(
             temps_result['gpu'] = None
 
     # Disk speed test — skip if storage category skipped
+    if scan_cancelled and scan_cancelled():
+        return {}
     if 'storage' in skip:
         results['disk_speed'] = {'status': 'skipped'}
         _log("  Drive speed: skipped\n")
@@ -2379,7 +2496,7 @@ def collect_advanced_health_summary(
             write = results['disk_speed'].get('display_write_mb_s', results['disk_speed'].get('write_mb_s'))
             read = results['disk_speed'].get('display_read_mb_s', results['disk_speed'].get('read_mb_s'))
             if write and read:
-                suffix = " (cached read corrected)" if results['disk_speed'].get('cached_read_likely') else ""
+                suffix = " (raw sample, possible cache hit — inconclusive, retest)" if results['disk_speed'].get('cached_read_likely') else ""
                 _log(f"  Drive speed: Read {read:.0f} MB/s, Write {write:.0f} MB/s{suffix}\n")
             else:
                 _log(f"  Drive speed: unavailable\n")
@@ -2388,6 +2505,8 @@ def collect_advanced_health_summary(
             results['disk_speed'] = {"status": "unavailable", "reason": str(e)}
 
     # CPU load temp — skip if cpu category skipped
+    if scan_cancelled and scan_cancelled():
+        return {}
     if 'cpu' in skip:
         results['cpu_load_temp'] = {'status': 'skipped'}
         _log("  CPU stress test: skipped\n")
@@ -2434,6 +2553,8 @@ def collect_advanced_health_summary(
                 temps_result['cpu_temp_c'] = None
 
     # Memory temp — DDR5 exposes sensors via LHM, DDR4 usually doesn't
+    if scan_cancelled and scan_cancelled():
+        return {}
     if 'ram' in skip:
         results['memory_temp_c'] = {'status': 'skipped'}
         _log("  Memory temp: skipped\n")
@@ -2451,6 +2572,8 @@ def collect_advanced_health_summary(
             results['memory_temp_c'] = None
 
     # GPU stress test — skip if gpu category skipped
+    if scan_cancelled and scan_cancelled():
+        return {}
     if 'gpu' in skip:
         results['gpu_load_temp'] = {'status': 'skipped'}
         _log("  GPU stress test: skipped\n")
@@ -2493,6 +2616,8 @@ def collect_advanced_health_summary(
                 except Exception as e:
                     logging.debug(f"WMI dedicated GPU query failed: {e}")
 
+            if scan_cancelled and scan_cancelled():
+                return {}
             if gpu_name:
                 _log(f"  Dedicated GPU detected ({gpu_name}) — running stress test...\n")
                 results['gpu_load_temp'] = collect_gpu_temp_under_load(
@@ -2501,7 +2626,7 @@ def collect_advanced_health_summary(
                     ramp_sec=15,
                     log_callback=log_callback,
                     temp_callback=stress_temp_callback,
-                    finished_callback=None,
+                    finished_callback=None, scan_cancelled=scan_cancelled,
                 )
             else:
                 _log("  No dedicated GPU detected — skipping GPU stress\n")
@@ -2516,13 +2641,21 @@ def collect_advanced_health_summary(
         results['_device_manager_errors'] = dm['devices']
 
     records = []
-    def record_result(key, value):
-        results[key] = value
-        records.append(CheckRecord(key, ADVANCED_CHECK_REGISTRY[key], normalize_check_outcome(value)))
-
-    # Only registered public checks contribute; derived metadata never does.
-    for key in ADVANCED_CHECK_REGISTRY:
-        record_result(key, results.get(key))
+    for key, label in ADVANCED_CHECK_REGISTRY.items():
+        value = results.setdefault(key, None)
+        detail = value if isinstance(value, dict) else {}
+        outcome = normalize_check_outcome(value)
+        reason = detail.get('reason') or {
+            'no_adapter': 'No adapter detected', 'disconnected': 'No active connection',
+            'permission_required': 'Windows permission required', 'none': 'No device detected',
+        }.get(detail.get('status'), 'No reading returned')
+        if key == 'disk_speed' and detail.get('cached_read_likely'):
+            outcome, reason = 'unavailable', 'Possible cache hit, retest required'
+        elif key == 'memory_temp_c' and value is None:
+            reason = 'Memory temperature sensor did not return a reading'
+        records.append(CheckRecord(key, label, outcome))
+        if outcome == 'unavailable':
+            _log(f"  {label} unavailable — {reason}\n")
     counts = summarize_check_records(records)
     results['_check_summary'] = asdict(counts)
     _log(f"Advanced health: {counts.passed}/{counts.attempted} attempted checks passed; "

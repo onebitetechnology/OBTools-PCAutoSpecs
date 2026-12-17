@@ -4,6 +4,7 @@ Handles system spec collection, upload, and GPU monitoring.
 """
 
 import time
+from threading import Event
 import logging
 from typing import Optional
 
@@ -25,6 +26,10 @@ def _log_upload_terminal_event(
     )
 
 
+class _ScanCancelled(Exception):
+    pass
+
+
 class SpecCollectorWorker(QThread):
     """Collect system specifications in the background."""
     progress = Signal(str)        # phase text ("Detecting CPU...")
@@ -36,11 +41,21 @@ class SpecCollectorWorker(QThread):
     stress_test_temp = Signal(float)       # live temp sample during stress test
     stress_test_finished = Signal()        # emitted when stress test ends
 
-    def __init__(self, skip_categories=None, quick_mode=False, parent=None):
+    def __init__(self, skip_categories=None, quick_mode=False, parent=None, device_type="Auto", inventory=None):
         super().__init__(parent)
-        self.skip_categories = skip_categories or set()
+        self.inventory = inventory or {}
+        self.device_type = device_type
+        self.skip_categories = set(skip_categories or ())
         self.quick_mode = quick_mode
         self._cancel_stress_test = False
+        self._stop_scan = Event()
+
+    def cancel_scan(self):
+        self._stop_scan.set()
+
+    def _checkpoint(self):
+        if self._stop_scan.is_set():
+            raise _ScanCancelled()
 
     def cancel_stress_test(self):
         """Request cancellation of the CPU stress test phase."""
@@ -49,17 +64,26 @@ class SpecCollectorWorker(QThread):
     def run(self):
         specs = None
         try:
-            self._cancel_stress_test = False
+            self._checkpoint()
             import pythoncom
             pythoncom.CoInitialize()
             try:
                 from system_specs import get_system_specs
                 specs = get_system_specs(
+                    checkpoint=self._checkpoint,
                     log_callback=lambda msg: self.log_message.emit(msg),
                     progress_callback=lambda phase: self.progress.emit(phase),
                     spec_callback=lambda s: self.spec_update.emit(dict(s)),
-                    skip_categories=self.skip_categories,
+                    skip_categories=self.skip_categories, device_type=self.device_type, inventory=self.inventory,
                 )
+                self._checkpoint()
+                from scan_policy import device_policy
+                kind, excluded = device_policy(specs.get('SystemType'), self.device_type)
+                specs['SystemType'] = kind
+                self.skip_categories.update(excluded)
+                specs['_job_skip_cats'] = self.skip_categories
+                if excluded:
+                    self.log_message.emit("  Desktop — skipping display, keyboard and battery tests.\n")
 
                 if self.quick_mode:
                     specs['AdvancedHealth'] = {}
@@ -77,10 +101,15 @@ class SpecCollectorWorker(QThread):
                             stress_started_callback=lambda: self.stress_test_started.emit(),
                             stress_temp_callback=lambda t: self.stress_test_temp.emit(t),
                             stress_finished_callback=lambda: self.stress_test_finished.emit(),
-                            stress_cancel_requested_callback=lambda: self._cancel_stress_test,
+                            stress_cancel_requested_callback=lambda: self._cancel_stress_test or self._stop_scan.is_set(),
+                            scan_cancelled=self._stop_scan.is_set,
                             skip_categories=self.skip_categories,
                         )
+                        self._checkpoint()
                         specs['AdvancedHealth'] = adv_health
+                        from system_specs import windows_update_summary
+                        specs.setdefault('AdvancedDiagnostics', {})['WindowsUpdate'] = windows_update_summary(
+                            adv_health.get('windows_update') or {})
 
                         # Bridge device manager errors from AdvancedHealth
                         dm_errors = adv_health.pop('_device_manager_errors', None)
@@ -88,16 +117,23 @@ class SpecCollectorWorker(QThread):
                             specs['DeviceManagerErrors'] = dm_errors
 
                         self.log_message.emit("  Advanced health checks complete\n")
+                    except _ScanCancelled:
+                        raise
                     except Exception as e:
                         logging.warning(f"Advanced health checks failed: {e}")
 
+                self._checkpoint()
                 self.finished.emit(specs)
             finally:
                 import gc
                 del specs
                 gc.collect()
                 pythoncom.CoUninitialize()
+        except _ScanCancelled:
+            logging.info("Scan cancelled by technician")
         except Exception as e:
+            if self._stop_scan.is_set():
+                return
             logging.error(f"Spec collection failed: {e}", exc_info=True)
             self.error.emit(str(e))
 
@@ -108,12 +144,13 @@ class UploadWorker(QThread):
     finished = Signal(bool, str)   # (success, message_or_id)
     confirm_customer = Signal(dict)  # emitted with customer info before upload
 
-    def __init__(self, api, ticket_id, note_html, skip_confirmation=False, parent=None):
+    def __init__(self, api, ticket_id, note_html, skip_confirmation=False, parent=None, confirmed_ticket=None):
         super().__init__(parent)
         self.api = api
         self.ticket_id = ticket_id
         self.note_html = note_html
         self._confirmed = True if skip_confirmation else None
+        self.confirmed_ticket = confirmed_ticket
 
     def set_confirmed(self, confirmed):
         """Called from GUI thread after customer confirmation dialog."""
@@ -124,12 +161,12 @@ class UploadWorker(QThread):
         try:
             self.progress.emit("Resolving ticket ID...", "")
             ticket_info = self.api.get_ticket_customer(self.ticket_id)
+            from scan_policy import same_ticket
+            if self.confirmed_ticket is not None and not same_ticket(self.confirmed_ticket, ticket_info):
+                raise RuntimeError("Ticket details changed. Review and confirm the ticket again before uploading.")
             resolved_id = ticket_info['id']
-            customer = ticket_info.get('customer_name', 'Unknown')
-            device = ticket_info.get('device', '')
             self.progress.emit(
-                f"Found ticket T-{self.ticket_id}: {customer}"
-                + (f" — {device}" if device else ""), "success")
+                f"Found ticket T-{self.ticket_id}", "success")
 
             # Emit customer info and wait for GUI confirmation unless this
             # ticket was already confirmed earlier in the flow.

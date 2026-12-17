@@ -46,6 +46,9 @@ class RepairDeskAPI:
 
     def _request(self, method, url, *, params=None, json_payload=None, timeout=30):
         self.last_request_outcome = RequestOutcome()
+        from settings import uses_staff_hub
+        if uses_staff_hub():
+            raise RuntimeError("This USB requires Staff Hub.")
         params = dict(params or {})
         headers = {"Content-Type": "application/json"}
         auth_mode = self.auth_mode or get_auth_mode()

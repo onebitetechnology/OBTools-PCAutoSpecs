@@ -7,6 +7,9 @@ package, and launches/applies it after the app exits.
 
 from __future__ import annotations
 
+import hashlib
+from uuid import uuid4
+import zipfile
 import json
 import logging
 import os
@@ -20,7 +23,7 @@ from typing import Callable, Dict, Optional
 
 import requests
 
-from settings import APP_NAME, APP_VERSION, load_settings, get_app_dir
+from settings import APP_NAME, APP_VERSION, load_settings, get_app_dir, portable_updates_enabled, updates_enabled
 
 REPO_OWNER = "onebitetechnology"
 REPO_NAME = "OBTools-PCAutoSpecs"
@@ -28,6 +31,7 @@ GITHUB_RELEASES_URL = (
     f"https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/releases"
 )
 INSTALLER_ASSET_NAME = "PCAutoSpec-Setup.exe"
+USB_ASSET_NAME = "PCAutoSpec-USB.zip"
 PORTABLE_ASSET_NAME = "PCAutoSpec-portable.zip"
 
 
@@ -151,6 +155,8 @@ def _select_release(releases: list[Dict], include_prereleases: bool) -> Optional
 
 
 def _download_root() -> Path:
+    if portable_updates_enabled():
+        return Path(get_app_dir()) / ".pcautospec-updates"
     base = Path(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir())
     root = base / APP_NAME / "updates"
     root.mkdir(parents=True, exist_ok=True)
@@ -178,6 +184,10 @@ def _clear_pending_metadata() -> None:
 
 def get_pending_update() -> Optional[Dict]:
     """Return pending downloaded update metadata if it still exists on disk."""
+    if portable_updates_enabled():
+        # A USB update must be matched to fresh release metadata, never to
+        # pending installer state left by another copy on the host PC.
+        return None
     path = _pending_metadata_path()
     if not path.exists():
         return None
@@ -213,6 +223,8 @@ def _select_installer_asset(release_data: Dict) -> Optional[Dict]:
 
 
 def _select_portable_asset(release_data: Dict) -> Optional[Dict]:
+    if portable_updates_enabled():
+        return next((a for a in release_data.get("assets", []) if a.get("name") == USB_ASSET_NAME), None)
     for asset in release_data.get("assets", []):
         if asset.get("name") == PORTABLE_ASSET_NAME:
             return asset
@@ -229,7 +241,7 @@ def check_for_updates(include_prereleases: Optional[bool] = None, timeout: int =
         include_prereleases = bool(load_settings().get("include_beta_updates", False))
 
     state = {
-        "supported": is_update_supported(),
+        "supported": is_update_supported() and updates_enabled(),
         "current_version": APP_VERSION,
         "include_prereleases": include_prereleases,
         "latest_version": None,
@@ -247,7 +259,8 @@ def check_for_updates(include_prereleases: Optional[bool] = None, timeout: int =
     }
 
     if not state["supported"]:
-        state["message"] = "Automatic update download is currently supported on Windows only."
+        state["message"] = ("Updates disabled for the standalone USB test." if not updates_enabled()
+                            else "Automatic update download is currently supported on Windows only.")
         return state
 
     pending = get_pending_update()
@@ -279,6 +292,7 @@ def check_for_updates(include_prereleases: Optional[bool] = None, timeout: int =
     except Exception as e:
         if state["downloaded"]:
             return state
+        state["check_failed"] = True
         state["message"] = f"Update check failed: {e}"
         return state
 
@@ -293,7 +307,7 @@ def check_for_updates(include_prereleases: Optional[bool] = None, timeout: int =
         release_data.get("tag_name") or release_data.get("name") or ""
     )
     release_notes = str(release_data.get("body") or "").strip()
-    use_portable_package = _is_running_from_removable_location()
+    use_portable_package = portable_updates_enabled() or _is_running_from_removable_location()
     package_kind = "portable" if use_portable_package else "installer"
     package_asset = (
         _select_portable_asset(release_data)
@@ -315,6 +329,9 @@ def check_for_updates(include_prereleases: Optional[bool] = None, timeout: int =
 
     current_key = _version_key(APP_VERSION)
     latest_key = _version_key(latest_version)
+
+    if portable_updates_enabled():
+        state["package_kind"] = "portable"
 
     if latest_key < current_key:
         state["available"] = False
@@ -338,6 +355,17 @@ def check_for_updates(include_prereleases: Optional[bool] = None, timeout: int =
         )
         return state
 
+    if portable_updates_enabled():
+        digest = package_asset.get("digest") or ""
+        if (package_asset.get("name") != USB_ASSET_NAME or
+                not re.fullmatch(r"sha256:[a-f0-9]{64}", digest) or
+                not re.fullmatch(r"[0-9]+(?:\.[0-9]+){2}(?:-[a-zA-Z0-9.-]+)?", latest_version)):
+            state["message"] = "Portable update unavailable. A verified portable ZIP is required."
+            return state
+        state["sha256"] = digest.split(":")[1]
+        cached = _download_root() / f"PCAutoSpec-portable-{latest_version}.zip"
+        if cached.is_file() and _file_digest(cached) == state["sha256"]:
+            state.update(downloaded=True, package_path=str(cached), installer_path=str(cached))
     state["download_url"] = package_asset.get("browser_download_url")
     state["package_kind"] = package_kind
     if state["downloaded"] and (state["package_path"] or state["installer_path"]):
@@ -350,6 +378,14 @@ def check_for_updates(include_prereleases: Optional[bool] = None, timeout: int =
     release_label = "Beta update" if state["prerelease"] else "Update"
     state["message"] = f"{release_label} {latest_version} is available."
     return state
+
+
+def _file_digest(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def download_update(
@@ -367,7 +403,13 @@ def download_update(
     if not download_url or not latest_version:
         raise RuntimeError("No downloadable update is available.")
 
+    if portable_updates_enabled() and (
+            package_kind != "portable" or not update_info.get("sha256")
+            or not re.fullmatch(r"[0-9]+(?:\.[0-9]+){2}(?:-[a-zA-Z0-9.-]+)?", latest_version)
+            or _version_key(latest_version) <= _version_key(APP_VERSION)):
+        raise RuntimeError("A newer verified USB package is required.")
     download_dir = _download_root()
+    download_dir.mkdir(parents=True, exist_ok=True)
     package_name = (
         f"PCAutoSpec-portable-{latest_version}.zip"
         if package_kind == "portable"
@@ -399,6 +441,9 @@ def download_update(
                         message = f"Downloading update... {downloaded // 1024} KB"
                     progress_callback(percent, message)
 
+    if portable_updates_enabled() and _file_digest(temp_path) != update_info["sha256"]:
+        temp_path.unlink()
+        raise RuntimeError("Downloaded USB update did not match the GitHub checksum.")
     temp_path.replace(package_path)
     metadata = {
         "version": latest_version,
@@ -407,7 +452,8 @@ def download_update(
         "package_kind": package_kind,
         "downloaded_at": datetime.utcnow().isoformat(timespec="seconds") + "Z",
     }
-    _save_pending_metadata(metadata)
+    if not portable_updates_enabled():
+        _save_pending_metadata(metadata)
 
     package_label = "Portable update" if package_kind == "portable" else "Update"
     return {
@@ -424,6 +470,7 @@ def launch_pending_update(
     install_dir: Optional[str] = None,
     app_pid: Optional[int] = None,
     relaunch_executable: Optional[str] = None,
+    expected_sha256: Optional[str] = None,
 ) -> None:
     """
     Launch the update package after the app exits.
@@ -442,6 +489,15 @@ def launch_pending_update(
         install_dir = get_app_dir()
 
     update_root = _download_root()
+    if portable_updates_enabled():
+        if (package.suffix.lower() != ".zip" or package.resolve().parent != update_root.resolve()
+                or Path(install_dir).resolve() != Path(get_app_dir()).resolve()
+                or not expected_sha256 or _file_digest(package) != expected_sha256):
+            raise RuntimeError("Check for updates again to verify this USB package.")
+        with zipfile.ZipFile(package) as archive:
+            if "PCAutoSpec.exe" not in archive.namelist() or archive.testzip():
+                raise RuntimeError("Invalid portable ZIP. No changes made.")
+        relaunch_executable = str(Path(install_dir) / "PCAutoSpec.exe")
     launcher_script = update_root / "launch-update.ps1"
     install_dir = str(Path(install_dir).resolve()) if install_dir else ""
     if app_pid is None:
@@ -451,10 +507,13 @@ def launch_pending_update(
     relaunch_executable = str(Path(relaunch_executable).resolve()) if relaunch_executable else ""
 
     if package.suffix.lower() == ".zip":
+        checksum = _file_digest(package)
+        if expected_sha256 and checksum != expected_sha256:
+            raise RuntimeError("Update checksum changed. Check for updates again.")
         if not install_dir:
             raise RuntimeError("Portable updates require a target folder.")
 
-        staging_dir = update_root / "portable-staging"
+        staging_dir = update_root / ("portable-staging-" + uuid4().hex)
         pending_metadata = _pending_metadata_path()
         log_path = update_root / "portable-apply.log"
         zip_path = str(package).replace("'", "''")
@@ -479,23 +538,23 @@ def launch_pending_update(
             f"$log = '{apply_log_path}'\n"
             f"$relaunch = '{relaunch_path}'\n"
             "'Starting portable update apply' | Out-File -FilePath $log -Encoding utf8 -Append\n"
-            "if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }\n"
             "New-Item -ItemType Directory -Path $stage | Out-Null\n"
-            "Expand-Archive -Path $zip -DestinationPath $stage -Force\n"
+            f"if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne '{checksum}') {{ throw 'Update checksum changed' }}\n"
+            "Expand-Archive -LiteralPath $zip -DestinationPath $stage -Force\n"
             "$items = @(Get-ChildItem -Path $stage -Force)\n"
             "$source = if ($items.Count -eq 1 -and $items[0].PSIsContainer) { $items[0].FullName } else { $stage }\n"
-            "& robocopy $source $dest /E /R:2 /W:1 /NFL /NDL /NJH /NJS /NP /XD logs /XF settings.json pending-update.json | Out-Null\n"
+            "& robocopy $source $dest /E /R:2 /W:1 /NFL /NDL /NJH /NJS /NP /XD logs .pcautospec-updates /XF settings.json pending-update.json pcautospec-device.json .pcautospec-hub-required .pcautospec-label.json portable-updates.enabled | Out-Null\n"
             "if ($LASTEXITCODE -gt 7) { throw ('Robocopy failed with exit code ' + $LASTEXITCODE) }\n"
-            "if (Test-Path $pending) { Remove-Item $pending -Force -ErrorAction SilentlyContinue }\n"
+            "if (Test-Path -LiteralPath $pending) { Remove-Item -LiteralPath $pending -Force -ErrorAction SilentlyContinue }\n"
             "'Portable update apply complete' | Out-File -FilePath $log -Encoding utf8 -Append\n"
-            "if ($relaunch -and (Test-Path $relaunch)) {\n"
+            "if ($relaunch -and (Test-Path -LiteralPath $relaunch)) {\n"
             "    Start-Sleep -Seconds 1\n"
             "    Start-Process -FilePath $relaunch -WorkingDirectory $dest -WindowStyle Normal | Out-Null\n"
             "    'Relaunched PC AutoSpec after portable update' | Out-File -FilePath $log -Encoding utf8 -Append\n"
             "}\n"
-            "Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue\n"
+            "Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue\n"
             "Remove-Item $PSCommandPath -Force -ErrorAction SilentlyContinue\n",
-            encoding="utf-8",
+            encoding="utf-8-sig",
         )
     else:
         installer_cmd = f'start "" "{package}"'

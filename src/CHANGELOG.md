@@ -2,6 +2,33 @@
 
 ---
 
+## v2.2.45-beta.59 — Beta
+
+- Select a technician before scanning. Registered drives use the Staff Hub list.
+- Reopen Job Setup after a full scan to upload existing results or explicitly run a new scan.
+- USB kits now check for a dedicated update separate from the full Windows portable download.
+
+## v2.2.45-beta.57 — USB pilot
+
+- USB Patch 14 starts full RepairDesk notes with the version and technician. Product SKU stays in the detailed local report only.
+- USB Patch 13 shows the registered name and version in the header. Press Esc during diagnostics to confirm cancellation. Cancelled scans discard partial results and never start an upload.
+- USB Patch 12 keeps registered drives on Staff Hub across settings changes and explains network denials and registration expiry. Scan Only remains available offline.
+- USB Patch 11 shortens RepairDesk notes while retaining the detailed scan data and diagnostic warnings.
+- USB Patch 10 displays hardware details as they arrive during Job Setup. Tests marked On scan wait for the technician.
+- USB Patch 9 sets the Windows taskbar group icon, identifies the connection used for speed tests, treats startup CPU usage as informational and logs PawnIO ownership.
+- USB Patch 8 flags cached disk reads for retest, shares a bounded Windows Update search, reuses drive mappings and logs unavailable checks. Expanded credential masking.
+- Check physical Ethernet link state and negotiated speed per adapter, including fractional gigabit rates, separately from internet throughput.
+- Measure download and upload speeds over the active internet connection on full network scans. Uncheck Internet speed in More options to avoid the Cloudflare test (up to 64 MB of test data).
+- Display Windows WiFi receive and transmit rates as a snapshot. A single low rate no longer triggers a critical issue.
+- Embed the PC pulse icon in both the USB launcher and the running PCAutoSpecUI.exe host. Set native icons before showing the main window.
+- Simplify Job Setup with ticket-first entry, Enter to start, and optional notes and tests under More options. Remove the Initial and Final report choice.
+- Start collecting hardware details while Job Setup is open. Reuse fresh results once and collect any missing details during the scan.
+- Detect desktops and mini PCs and skip display, keyboard and battery checks. Show the detected type in Job Setup and require a selection when detection is uncertain.
+- Run the keyboard test alongside diagnostics. Wait for both before upload, skip the keyboard after five idle minutes, and keep the GPU reminder non-blocking.
+- Choose Scan Only for manual review or Scan & Upload to confirm the ticket and upload after testing. Upload actions stay disabled until a ticket number is entered. The More options triangle expands downward and includes a separate overview-only upload.
+- Route registered USBs through Staff Hub for ticket confirmation and verified diagnostic notes. Requires the coordinated Staff Hub reporting update.
+- On normal exit, attempt to remove only a verified PawnIO installation made by this session. Review any cleanup warning before returning a PC.
+
 ## v2.2.45-beta.56 — 2026-09-23
 
 - Use drive-reported NVMe warning and critical temperature thresholds when available; retain an explicitly labelled generic guideline when unavailable.

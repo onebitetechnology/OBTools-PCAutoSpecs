@@ -85,5 +85,14 @@ if __name__ == "__main__":
     src_path = Path(__file__).parent / "src"
     sys.path.insert(0, str(src_path))
 
+    # The USB host owns installation. A differential release can replace
+    # updater.py, so bind its launcher before either UI imports it.
+    if sys.platform == "win32" and not getattr(sys, "frozen", False):
+        from settings import is_usb_trial, portable_updates_enabled
+        if is_usb_trial() and portable_updates_enabled():
+            import updater
+            from portable_updater import launch_pending_update
+            updater.launch_pending_update = launch_pending_update
+
     from AutoSpecUploaderGUI import main
     main()

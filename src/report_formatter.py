@@ -12,7 +12,10 @@ Usage:
 """
 
 import re
-from hardware_classification import classify_drive_identity, assess_drive_performance
+from html import escape
+from hardware_classification import classify_drive_identity, drive_benchmark_summary
+from diagnostics.advanced_health import ethernet_rows, wifi_link_snapshot
+from diagnostics.internet_speed import speed_rows, speed_route
 from diagnostics.thermal_summary import cpu_temperature_rows, cpu_temperature_issues
 from datetime import datetime
 from pathlib import Path
@@ -40,13 +43,18 @@ class ReportFormatter:
 
 
     def format_diagnostic_note(self, specs, upload_mode='full'):
-        """
-        Transform system specs dictionary into HTML diagnostic note for RepairDesk.
-        """
+        """Format the note shared by preview, direct uploads and Staff Hub."""
+        return self._format_report(specs, upload_mode, detailed=False)
+
+    def format_detailed_report(self, specs):
+        """Preserve the expanded HTML for local review and future exports."""
+        return self._format_report(specs, 'full', detailed=True)
+
+    def _format_report(self, specs, upload_mode, *, detailed):
         if upload_mode == 'overview':
             sections = [self._format_overview_only_note(specs)]
         else:
-            sections = [self._format_system_overview_section(specs)]
+            sections = [self._format_system_overview_section(specs, detailed=detailed)]
 
             critical = self._format_critical_issues(specs)
             if critical:
@@ -55,17 +63,18 @@ class ReportFormatter:
             if warnings:
                 sections.append(['<strong>Storage Warnings</strong>'] + [f'- {item}' for item in warnings])
 
-            sections.append(self._format_cpu_section(specs))
-            sections.append(self._format_ram_section(specs))
+            sections.append(self._format_cpu_section(specs, detailed=detailed))
+            if detailed:
+                sections.append(self._format_ram_section(specs))
             sections.append(self._format_gpu_section(specs))
-            sections.append(self._format_motherboard_bios_section(specs))
+            sections.append(self._format_motherboard_bios_section(specs, detailed=detailed))
 
-            battery = self._format_battery_config(specs)
+            battery = self._format_battery_config(specs, detailed=detailed)
 
-            storage = self._format_storage_health_comprehensive(specs)
+            storage = self._format_storage_health_comprehensive(specs, detailed=detailed)
 
-            network = self._format_network_hardware(specs)
-            monitors = self._format_display_config(specs)
+            network = self._format_network_hardware(specs, detailed=detailed)
+            monitors = self._format_display_config(specs, detailed=detailed)
 
             health = self._format_advanced_health(specs)
             if storage:
@@ -189,19 +198,14 @@ class ReportFormatter:
 
         return labels
 
-    def _get_report_meta_lines(self, specs, upload_title):
-        """Shared header lines for both overview and full uploads."""
-        lines = []
+    def _get_report_meta_lines(self, specs, upload_title=None):
+        """Full ticket notes start with the version. Other formats retain their title."""
+        prefix = f"<strong>{upload_title}</strong>: PC AutoSpec " if upload_title else ""
+        summary_line = f"{prefix}Version {APP_VERSION}"
         tech_name = specs.get('_job_tech_name', '')
-        if upload_title:
-            summary_line = f"<strong>{upload_title}</strong>: PC AutoSpec Version {APP_VERSION}"
-            if tech_name:
-                summary_line += f". Uploaded by: {tech_name}"
-            lines.append(summary_line)
-        elif tech_name:
-            lines.append(f"<strong>Uploaded by:</strong> {tech_name}")
-
-        return lines
+        if tech_name:
+            summary_line += f". Uploaded by: {escape(tech_name)}"
+        return [summary_line]
 
     def _format_overview_only_note(self, specs):
         """Short upload for routine tickets."""
@@ -485,7 +489,7 @@ class ReportFormatter:
         """Return a critical/warning line for abnormal C: drive speed."""
         advanced = specs.get('AdvancedHealth', {})
         disk_speed = advanced.get('disk_speed', {})
-        if disk_speed.get('status') != 'ok':
+        if disk_speed.get('status') != 'ok' or disk_speed.get('cached_read_likely'):
             return None
 
         read_mb = disk_speed.get('display_read_mb_s', disk_speed.get('read_mb_s', 0))
@@ -502,8 +506,6 @@ class ReportFormatter:
         is_ssd = drive_type in ('NVMe SSD', 'SATA SSD', 'SSD')
 
         speed_text = f"Read {read_mb:.0f} MB/s, Write {write_mb:.0f} MB/s"
-        if disk_speed.get('cached_read_likely'):
-            speed_text += ", cached read corrected"
 
         if is_ssd and (read_mb < 400 or write_mb < 150):
             drive_label = drive_type or 'SSD'
@@ -511,7 +513,7 @@ class ReportFormatter:
                 drive_label = f"{drive_model} ({drive_label})"
             return (
                 f"Drive Performance: CRITICAL - {drive_label} measured below the SSD service threshold "
-                f"({speed_text}) - investigate drive/controller health or replace the SSD"
+                f"({speed_text}) - retest independently and check drive/controller health"
             )
 
         if read_mb < 80 or write_mb < 50:
@@ -535,43 +537,46 @@ class ReportFormatter:
     # RepairDesk note sections
     # ────────────────────────────────────────────────────────────────────
 
-    def _format_system_overview_section(self, specs):
+    def _format_system_overview_section(self, specs, *, detailed=True):
         """Format the top system overview section with a compact summary first."""
-        lines = self._get_report_meta_lines(specs, "Full Diagnostic Results")
+        lines = self._get_report_meta_lines(specs, "Full Diagnostic Results" if detailed else None)
         lines.extend(self._build_compact_system_overview_lines(specs))
 
-        system_type = specs.get('SystemType', 'Unknown')
-        if system_type and system_type != 'Unknown':
-            lines.append(f"<strong>System Type:</strong> {system_type}")
+        if detailed:
+            system_type = specs.get('SystemType', 'Unknown')
+            if system_type and system_type != 'Unknown':
+                lines.append(f"<strong>System Type:</strong> {system_type}")
 
         hp_specific = specs.get('HPSpecific', {}) or {}
         family = hp_specific.get('system_family', '').strip()
         if family:
             lines.append(f"<strong>Product Family:</strong> {family}")
-        sku = hp_specific.get('system_sku', '').strip()
-        if sku and not re.match(r'^[0\s]+$', sku):
-            lines.append(f"<strong>Product SKU:</strong> {sku}")
 
-        windows_details = specs.get('WindowsDetails', '')
-        if isinstance(windows_details, str) and windows_details not in ('Unknown', 'Windows details unavailable'):
-            details_dict = {}
-            for part in windows_details.split(', '):
-                if ':' in part:
-                    key, value = part.split(':', 1)
-                    details_dict[key.strip()] = value.strip()
+        if detailed:
+            sku = hp_specific.get('system_sku', '').strip()
+            if sku and not re.match(r'^[0\s]+$', sku):
+                lines.append(f"<strong>Product SKU:</strong> {sku}")
 
-            for key in ('Version', 'Build', 'Installed', 'Last Boot'):
-                value = details_dict.get(key)
-                if value:
-                    lines.append(f"<strong>{key}:</strong> {value}")
+            windows_details = specs.get('WindowsDetails', '')
+            if isinstance(windows_details, str) and windows_details not in ('Unknown', 'Windows details unavailable'):
+                details_dict = {}
+                for part in windows_details.split(', '):
+                    if ':' in part:
+                        key, value = part.split(':', 1)
+                        details_dict[key.strip()] = value.strip()
 
-        system_health = specs.get('SystemHealth', '')
-        if isinstance(system_health, list) and system_health:
-            lines.append(f"<strong>Runtime Health:</strong> {system_health[0]}")
-            for metric in system_health[1:]:
-                lines.append(metric)
-        elif system_health and system_health != 'Unknown':
-            lines.append(f"<strong>Runtime Health:</strong> {system_health}")
+                for key in ('Version', 'Build', 'Installed', 'Last Boot'):
+                    value = details_dict.get(key)
+                    if value:
+                        lines.append(f"<strong>{key}:</strong> {value}")
+
+            system_health = specs.get('SystemHealth', '')
+            if isinstance(system_health, list) and system_health:
+                lines.append(f"<strong>Runtime Health:</strong> {system_health[0]}")
+                for metric in system_health[1:]:
+                    lines.append(metric)
+            elif system_health and system_health != 'Unknown':
+                lines.append(f"<strong>Runtime Health:</strong> {system_health}")
 
         return lines
 
@@ -651,9 +656,6 @@ class ReportFormatter:
         # CPU/RAM usage
         system_health = specs.get('SystemHealth', '')
         if system_health:
-            cpu_match = re.search(r'CPU Usage[:\s]+([\d.]+)%', system_health, re.IGNORECASE)
-            if 'cpu' not in skip_cats and cpu_match and float(cpu_match.group(1)) > 25:
-                issues.append(f"CPU Usage: HIGH ({float(cpu_match.group(1)):.0f}% pre-test baseline)")
             ram_match = re.search(r'Memory Usage[:\s]+([\d.]+)%', system_health, re.IGNORECASE)
             if 'ram' not in skip_cats and ram_match and float(ram_match.group(1)) > 85:
                 issues.append(f"RAM Usage: HIGH ({float(ram_match.group(1)):.0f}%)")
@@ -746,14 +748,11 @@ class ReportFormatter:
             pass
         elif wifi_status == 'ok':
             signal  = wifi.get('signal_pct')
-            rx_rate = wifi.get('rx_rate_mbps')
             gen     = wifi.get('radio_type', '')
             if signal is not None and signal < 20:
                 issues.append(f"WiFi Signal: VERY WEAK ({signal}%) \u2014 likely causing dropouts/disconnections")
             elif signal is not None and signal < 40:
                 issues.append(f"WiFi Signal: WEAK ({signal}%) \u2014 poor connection quality")
-            if rx_rate is not None and rx_rate < 54 and gen.lower() not in ('802.11g', '802.11b'):
-                issues.append(f"WiFi Link Speed: VERY LOW ({rx_rate:.0f} Mbps) \u2014 possible adapter issue or heavy interference")
             if gen and gen.lower() in ('802.11g', '802.11b'):
                 issues.append(f"WiFi Adapter: Outdated standard ({gen}) \u2014 consider USB WiFi adapter upgrade")
 
@@ -833,15 +832,9 @@ class ReportFormatter:
                         f"Battery Health: WARNING ({health:.0f}% health - monitor and plan replacement)"
                     )
 
-        # Check for high CPU usage - SystemHealth is a string, parse it
+        # A brief startup CPU sample cannot establish sustained load.
         system_health = specs.get('SystemHealth', '')
         if system_health:
-            cpu_match = re.search(r'CPU Usage[:\s]+([\d.]+)%', system_health, re.IGNORECASE)
-            if cpu_match:
-                cpu_usage = float(cpu_match.group(1))
-                if 'cpu' not in skip_cats and cpu_usage > 25:
-                    issues.append(f"CPU Usage: HIGH ({cpu_usage}% pre-test baseline - investigate background load)")
-
             # Check for high RAM usage
             ram_match = re.search(r'Memory Usage[:\s]+([\d.]+)%', system_health, re.IGNORECASE)
             if ram_match:
@@ -904,7 +897,7 @@ class ReportFormatter:
 
         return lines
 
-    def _format_cpu_section(self, specs):
+    def _format_cpu_section(self, specs, *, detailed=True):
         """Format CPU section to match the UI CPU card."""
         lines = ["<strong>CPU</strong>"]
 
@@ -920,23 +913,25 @@ class ReportFormatter:
         cpu_model = cpu_model.replace('CPU @', '').strip()
         lines.append(f"<strong>Processor:</strong> {cpu_model}")
 
-        for label, value in re.findall(r'(Base|Boost|Current|WMI max):\s*([\d.]+)\s*GHz', cpu_raw):
-            lines.append(f'<strong>{label} Clock:</strong> {value} GHz')
+        if detailed:
+            for label, value in re.findall(r'(Base|Boost|Current|WMI max):\s*([\d.]+)\s*GHz', cpu_raw):
+                lines.append(f'<strong>{label} Clock:</strong> {value} GHz')
 
 
-        ct = re.search(r'\((\d+)C/(\d+)T\)', cpu_raw)
-        if ct:
-            lines.append(f"<strong>Cores / Threads:</strong> {ct.group(1)} / {ct.group(2)}")
+            ct = re.search(r'\((\d+)C/(\d+)T\)', cpu_raw)
+            if ct:
+                lines.append(f"<strong>Cores / Threads:</strong> {ct.group(1)} / {ct.group(2)}")
 
         if cpu_details.get('generation'):
             gen_text = cpu_details['generation']
             if cpu_details.get('year'):
                 gen_text += f" ({cpu_details['year']})"
             lines.append(f"<strong>Generation:</strong> {gen_text}")
-        if cpu_details.get('socket'):
-            lines.append(f"<strong>Socket:</strong> {cpu_details['socket']}")
-        if cpu_details.get('tdp'):
-            lines.append(f"<strong>TDP:</strong> {cpu_details['tdp']}W")
+        if detailed:
+            if cpu_details.get('socket'):
+                lines.append(f"<strong>Socket:</strong> {cpu_details['socket']}")
+            if cpu_details.get('tdp'):
+                lines.append(f"<strong>TDP:</strong> {cpu_details['tdp']}W")
 
         advanced = specs.get('AdvancedHealth', {})
         temps = advanced.get('temperatures', {})
@@ -951,9 +946,11 @@ class ReportFormatter:
 
         load = advanced.get('cpu_load_temp', {})
         for label, value, _ in cpu_temperature_rows(load):
+            if not detailed and label == 'Transient ramp peak':
+                continue
             lines.append(f'<strong>{label}:</strong> {value}')
 
-        if cpu_details.get('windows_compatibility'):
+        if detailed and cpu_details.get('windows_compatibility'):
             lines.append(f"<strong>Windows Compat:</strong> {cpu_details['windows_compatibility']}")
         if cpu_details.get('upgrade_path'):
             lines.append(f"<strong>Upgrade Options:</strong> {', '.join(cpu_details['upgrade_path'][:3])}")
@@ -1062,7 +1059,7 @@ class ReportFormatter:
 
         return lines
 
-    def _format_motherboard_bios_section(self, specs):
+    def _format_motherboard_bios_section(self, specs, *, detailed=True):
         """Format motherboard and BIOS section to match the UI card."""
         lines = ["<strong>Motherboard & BIOS</strong>"]
 
@@ -1074,11 +1071,12 @@ class ReportFormatter:
             lines.append("<strong>Status:</strong> Test skipped")
             return lines
 
-        lines.append(f"<strong>Motherboard:</strong> {motherboard}")
+        if detailed:
+            lines.append(f"<strong>Motherboard:</strong> {motherboard}")
 
-        chipset = specs.get('Chipset', '')
-        if chipset:
-            lines.append(f"<strong>Chipset:</strong> {chipset}")
+            chipset = specs.get('Chipset', '')
+            if chipset:
+                lines.append(f"<strong>Chipset:</strong> {chipset}")
 
         mobo_specs = specs.get('MotherboardSpecs')
         if mobo_specs:
@@ -1093,6 +1091,8 @@ class ReportFormatter:
         for detail_line in specs.get('BIOSDetails', []):
             if ':' in detail_line:
                 key, value = detail_line.split(':', 1)
+                if not detailed and key.strip().casefold() == 'boot mode':
+                    continue
                 lines.append(f"<strong>{key.strip()}:</strong> {value.strip()}")
 
         return lines
@@ -1315,7 +1315,7 @@ class ReportFormatter:
 
         return lines
 
-    def _format_storage_health_comprehensive(self, specs):
+    def _format_storage_health_comprehensive(self, specs, *, detailed=True):
         """Format comprehensive storage health for ALL drives - matches Activity Log counts"""
         lines = []
         lines.append("<strong>Storage</strong>")
@@ -1422,23 +1422,24 @@ class ReportFormatter:
                 elif 'CSMI' in data_source:
                     lines.append("<strong>Note:</strong> RAID controller — SMART via CSMI passthrough")
 
-            # Full SMART details — mirror everything the GUI shows
-            if drive.get('power_on_hours'):
-                hours = drive['power_on_hours']
-                years = hours / 8760
-                lines.append(f"<strong>Runtime:</strong> {hours:,}h (~{years:.1f} years)")
+            if detailed:
+                # Full SMART details — mirror everything the GUI shows
+                if drive.get('power_on_hours'):
+                    hours = drive['power_on_hours']
+                    years = hours / 8760
+                    lines.append(f"<strong>Runtime:</strong> {hours:,}h (~{years:.1f} years)")
 
-            if drive.get('power_cycles') is not None:
-                lines.append(f"<strong>Power Cycles:</strong> {drive['power_cycles']:,}")
+                if drive.get('power_cycles') is not None:
+                    lines.append(f"<strong>Power Cycles:</strong> {drive['power_cycles']:,}")
 
-            if drive.get('temperature') is not None:
-                lines.append(f"<strong>Temperature:</strong> {drive['temperature']}°C")
+                if drive.get('temperature') is not None:
+                    lines.append(f"<strong>Temperature:</strong> {drive['temperature']}°C")
 
-            if drive.get('percentage_used') is not None:
-                lines.append(f"<strong>Endurance Used:</strong> {drive['percentage_used']}% (manufacturer estimate)")
+                if drive.get('percentage_used') is not None:
+                    lines.append(f"<strong>Endurance Used:</strong> {drive['percentage_used']}% (manufacturer estimate)")
 
-            if drive.get('available_spare') is not None:
-                lines.append(f"<strong>Available Spare:</strong> {drive['available_spare']}%")
+                if drive.get('available_spare') is not None:
+                    lines.append(f"<strong>Available Spare:</strong> {drive['available_spare']}%")
 
             if drive.get('reallocated_sectors') and drive['reallocated_sectors'] > 0:
                 lines.append(f"<strong>Reallocated Sectors:</strong> {drive['reallocated_sectors']}")
@@ -1455,7 +1456,7 @@ class ReportFormatter:
             if drive.get('data_units_written') is not None:
                 lines.append(f"<strong>Data Written:</strong> {drive['data_units_written']:.1f} TB")
 
-            if drive.get('unsafe_shutdowns') and drive['unsafe_shutdowns'] > 0:
+            if detailed and drive.get('unsafe_shutdowns') and drive['unsafe_shutdowns'] > 0:
                 lines.append(f"<strong>Unsafe Shutdowns:</strong> {drive['unsafe_shutdowns']:,}")
 
             if drive.get('media_errors') and drive['media_errors'] > 0:
@@ -1494,15 +1495,12 @@ class ReportFormatter:
         advanced = specs.get('AdvancedHealth', {})
         disk_speed = advanced.get('disk_speed', {})
         if disk_speed.get('status') == 'ok':
-            read_speed = disk_speed.get('display_read_mb_s', disk_speed.get('read_mb_s', 0))
-            write_speed = disk_speed.get('display_write_mb_s', disk_speed.get('write_mb_s', 0))
-            speed_cat = assess_drive_performance(read_mb_s=read_speed, write_mb_s=write_speed).band + ' performance'
-            suffix = " (cached read corrected)" if disk_speed.get('cached_read_likely') else ""
-            lines.append(f"<strong>Disk Speed (C:):</strong> {read_speed:.0f} MB/s read, {write_speed:.0f} MB/s write ({speed_cat}){suffix}")
+            summary, _ = drive_benchmark_summary(disk_speed)
+            lines.append(f"<strong>Disk Speed (C:):</strong> {summary}")
 
         return lines
 
-    def _format_network_hardware(self, specs):
+    def _format_network_hardware(self, specs, *, detailed=True):
         """Format network/peripheral details to mirror the UI section."""
         content = []
         skip_cats = specs.get('_job_skip_cats', set())
@@ -1511,7 +1509,7 @@ class ReportFormatter:
         if 'network' in skip_cats or network == 'Test skipped':
             return ["<strong>Network & Peripherals</strong>", "<strong>Status:</strong> Test skipped"]
 
-        if network:
+        if detailed and network:
             if isinstance(network, str):
                 network_adapters = [adapter.strip() for adapter in network.split('\n') if adapter.strip()]
             else:
@@ -1541,18 +1539,21 @@ class ReportFormatter:
 
                     if mac_address:
                         content.append(f"  - MAC Address: {mac_address}")
-                    if speed_info:
+                    if speed_info and not any(
+                                port['name'] == adapter_name for port in
+                                specs.get('AdvancedHealth', {}).get('ethernet', {}).get('ports', [])):
                         content.append(f"  - Link Speed: {speed_info}")
                     if driver_info:
                         content.append(f"  - Driver: {driver_info.strip()}")
 
         advanced = specs.get('AdvancedHealth', {})
+        for label, value in ethernet_rows(advanced.get('ethernet')):
+            content.append(f'<strong>{label}:</strong> {escape(value)}')
         wifi = advanced.get('wifi', {})
         wifi_status = wifi.get('status')
         if wifi_status == 'ok':
             signal = wifi.get('signal_pct')
-            rx_rate = wifi.get('rx_rate_mbps')
-            tx_rate = wifi.get('tx_rate_mbps')
+            snapshot = wifi_link_snapshot(wifi)
             gen = wifi.get('wifi_gen', wifi.get('radio_type', ''))
             ssid = wifi.get('ssid', '')
             adapter = wifi.get('adapter_name', '')
@@ -1560,7 +1561,7 @@ class ReportFormatter:
                 content.append(f"<strong>WiFi Adapter:</strong> {adapter}")
             if gen:
                 content.append(f"<strong>WiFi Standard:</strong> {gen}")
-            if ssid:
+            if detailed and ssid:
                 content.append(f"<strong>SSID:</strong> {ssid}")
             if signal is not None:
                 signal_label = (
@@ -1569,8 +1570,8 @@ class ReportFormatter:
                     f"{signal}%"
                 )
                 content.append(f"<strong>WiFi Signal:</strong> {signal_label}")
-            if rx_rate and tx_rate:
-                content.append(f"<strong>Link Speed:</strong> {rx_rate:.0f} / {tx_rate:.0f} Mbps (RX/TX)")
+            if detailed and snapshot:
+                content.append(f"<strong>WiFi link snapshot:</strong> {snapshot} (not an internet speed test)")
         elif wifi_status == 'disconnected':
             content.append("<strong>WiFi:</strong> Adapter present but not connected")
         elif wifi_status == 'permission_required':
@@ -1578,13 +1579,19 @@ class ReportFormatter:
         elif wifi_status == 'no_adapter':
             content.append("<strong>WiFi:</strong> No wireless adapter detected")
 
+        rows = speed_rows(advanced.get('internet_speed'))
+        if detailed and len(rows) == 2:
+            content.extend(['', f'<strong>Internet speed test:</strong> {escape(speed_route(advanced))} (Cloudflare)'])
+        for label, value in rows:
+            content.append(f'<strong>{label}:</strong> {value}')
+
         if content:
             lines = ["<strong>Network & Peripherals</strong>"]
             lines.extend(content)
             return lines
         return []
 
-    def _format_display_config(self, specs):
+    def _format_display_config(self, specs, *, detailed=True):
         """Format display configuration section — only emits if display data exists"""
         content = []
         skip_cats = specs.get('_job_skip_cats', set())
@@ -1612,7 +1619,7 @@ class ReportFormatter:
             if panel_details.get('model_code'):
                 content.append(f"<strong>Part Number:</strong> {panel_details['model_code']} (use for LCD replacement ordering)")
 
-            if panel_details.get('serial_number'):
+            if detailed and panel_details.get('serial_number'):
                 content.append(f"<strong>Panel Serial Number:</strong> {panel_details['serial_number']}")
 
             content.append("")
@@ -1648,11 +1655,11 @@ class ReportFormatter:
                     touch_status = "Unknown"
                 content.append(f"<strong>Touch Screen:</strong> {touch_status}")
 
-            if panel_details.get('connection_type'):
+            if detailed and panel_details.get('connection_type'):
                 content.append(f"<strong>Connection Type:</strong> {panel_details['connection_type']}")
 
             # Manufacturing details
-            if panel_details.get('manufacture_year'):
+            if detailed and panel_details.get('manufacture_year'):
                 mfg_text = str(panel_details['manufacture_year'])
                 if panel_details.get('manufacture_week'):
                     mfg_text += f" (Week {panel_details['manufacture_week']})"
@@ -1735,7 +1742,7 @@ class ReportFormatter:
         model_name = _clean(battery_details.get('model_name'))
         return unique_id or model_name
 
-    def _format_battery_config(self, specs):
+    def _format_battery_config(self, specs, *, detailed=True):
         """Format battery information section for laptops"""
         lines = []
         lines.append("<strong>Battery</strong>")
@@ -1767,7 +1774,7 @@ class ReportFormatter:
                     lines.append(f"<strong>Battery:</strong> {model}")
 
             # Chemistry
-            if battery_details.get('chemistry'):
+            if detailed and battery_details.get('chemistry'):
                 lines.append(f"<strong>Chemistry:</strong> {battery_details['chemistry']}")
 
             lines.append("")
@@ -1781,13 +1788,14 @@ class ReportFormatter:
             if design_capacity:
                 lines.append(f"<strong>Design Capacity:</strong> {design_capacity}")
 
-            full_charge_capacity = self._format_battery_capacity(
-                battery_details.get('full_charge_capacity_mwh'),
-                battery_details.get('full_charge_capacity_wh'),
-                battery_details.get('full_charge_capacity_mah'),
-            )
-            if full_charge_capacity:
-                lines.append(f"<strong>Full Charge Capacity:</strong> {full_charge_capacity}")
+            if detailed:
+                full_charge_capacity = self._format_battery_capacity(
+                    battery_details.get('full_charge_capacity_mwh'),
+                    battery_details.get('full_charge_capacity_wh'),
+                    battery_details.get('full_charge_capacity_mah'),
+                )
+                if full_charge_capacity:
+                    lines.append(f"<strong>Full Charge Capacity:</strong> {full_charge_capacity}")
 
             if battery_details.get('health_percent'):
                 health = battery_details['health_percent']
@@ -1795,7 +1803,7 @@ class ReportFormatter:
                 lines.append(f"<strong>Battery Health:</strong> {health}% ({wear}% wear)")
 
             # Cycle Count
-            if battery_details.get('cycle_count'):
+            if detailed and battery_details.get('cycle_count'):
                 lines.append(f"<strong>Cycle Count:</strong> {battery_details['cycle_count']}")
 
             # Battery assessment (Excellent/Good/Fair/Poor) — mirrors GUI
@@ -1839,7 +1847,7 @@ class ReportFormatter:
                              f"(drawing from battery)")
 
             # Voltage
-            if battery_details.get('voltage_v'):
+            if detailed and battery_details.get('voltage_v'):
                 lines.append(f"<strong>Voltage:</strong> {battery_details['voltage_v']}V")
 
             # Estimated runtime (only shown when on battery and available)
@@ -1898,13 +1906,13 @@ class ReportFormatter:
 
             lines.append("")
 
-            lines.append("<strong>Idle Performance:</strong>")
+            lines.append("<strong>Pre-test usage:</strong>")
 
             # Parse CPU usage from SystemHealth string
             cpu_match = re.search(r'CPU Usage[:\s]+([\d.]+)%', system_health, re.IGNORECASE)
             if cpu_match:
                 cpu_usage = float(cpu_match.group(1))
-                cpu_context = self._get_context_indicator(cpu_usage, 'cpu')
+                cpu_context = '(startup sample — recheck at idle)' if cpu_usage > 25 else '(startup sample)'
                 lines.append(f"  <strong>CPU:</strong> {cpu_usage}% {cpu_context}")
 
             # Parse RAM usage from SystemHealth string
@@ -2074,6 +2082,9 @@ class ReportFormatter:
         if 'windows_update' in skip_cats:
             lines.append("<strong>Windows Update:</strong> Test skipped")
         elif wu_health.get('status') == 'ok':
+            available = wu_health.get('available_updates_count')
+            if available is not None:
+                lines.append(f"<strong>Windows Update:</strong> {available} pending")
             last_update = wu_health.get('last_update') or {}
             if last_update:
                 update_bits = [last_update.get('hotfix_id', 'Unknown')]
@@ -2084,14 +2095,14 @@ class ReportFormatter:
                 lines.append(f"<strong>Windows Update:</strong> Last installed — {' — '.join(update_bits)}")
             else:
                 lines.append("<strong>Windows Update:</strong> No recent installed update detected")
-            failed = wu_health.get('failed_updates_last_30_days', 0)
+            failed = wu_health.get('failed_updates_last_30_days')
             lines.append(
-                f"  - Failed updates (30 days): {failed if failed else 'None'}"
+                f"  - Failed updates (30 days): {failed if failed is not None else 'Unavailable'}"
             )
             lines.append(
                 "  - Pending reboot: Yes — restart recommended"
                 if wu_health.get('pending_reboot')
-                else "  - Pending reboot: No"
+                else "  - Pending reboot: No" if wu_health.get("pending_reboot") is False else "  - Pending reboot: Unavailable"
             )
             driver_count = int(wu_health.get('driver_updates_count', 0) or 0)
             optional_count = int(wu_health.get('optional_updates_count', 0) or 0)
@@ -2103,6 +2114,11 @@ class ReportFormatter:
                     lines.append(f"    • Driver: {title}")
                 for title in (wu_health.get('optional_update_titles') or [])[:5]:
                     lines.append(f"    • Optional: {title}")
+
+        elif wu_health:
+            lines.append("<strong>Windows Update:</strong> Pending update count unavailable")
+            if wu_health.get('pending_reboot'):
+                lines.append("  - Pending reboot: Yes — restart recommended")
 
         manufacturer_tools = specs.get('ManufacturerUpdateTools', {}) or {}
         if 'manufacturer_updates' in skip_cats:

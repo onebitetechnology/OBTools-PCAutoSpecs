@@ -8,7 +8,7 @@ from panels import SystemInfoPanel
 def test_actual_panel_report_and_issues(identity,read,band):
     drive = dict(model='Example',physical_type=identity,friendly_type='SATA SSD',status='Unknown')
     specs = {'Storage':'Drive C: 500GB total, 100 GB free (80% used) - Example (SATA SSD)',
-             'StorageHealth':[drive], 'AdvancedHealth':{'disk_speed':{'status':'ok','read_mb_s':read,'write_mb_s':180,'cached_read_likely':True}}}
+             'StorageHealth':[drive], 'AdvancedHealth':{'disk_speed':{'status':'ok','read_mb_s':read,'write_mb_s':180,'cached_read_likely':False}}}
     rows=[]
     sec=NS(clear_dynamic=lambda:None,add_info_row=lambda key,value,**kw:rows.append((key,value)))
     panel=NS(_sec_storage=sec,_detect_drive_type=SystemInfoPanel._detect_drive_type,
@@ -21,13 +21,23 @@ def test_actual_panel_report_and_issues(identity,read,band):
     text=' '.join(f._format_storage_health_comprehensive(specs))
     assert f'Example ({identity})' in text
     assert f'{band} performance' in text
-    assert 'cached read corrected' in text
+    assert 'cached read corrected' not in text
     issue=f._build_drive_speed_issue(specs)
     if identity == 'NVMe SSD':
         assert '(NVMe SSD) measured below the SSD service threshold' in issue
     else:
         assert issue is None
     assert not any(x in text+str(issue) for x in ('HDD/Slow','SATA SSD performance','NVMe SSD performance'))
+
+    sample = specs['AdvancedHealth']['disk_speed']
+    sample.update(cached_read_likely=True, read_mb_s=1553, display_read_mb_s=322, write_mb_s=280)
+    rows.clear()
+    SystemInfoPanel._update_storage(panel, specs)
+    text = ' '.join(f._format_storage_health_comprehensive(specs))
+    for output in (text, str(rows)):
+        assert 'Read inconclusive' in output and 'retest' in output and '280 MB/s' in output
+        assert '322 MB/s' not in output and 'performance' not in output
+    assert f._build_drive_speed_issue(specs) is None
 
 
 def test_real_boot_collector_and_dialog_do_not_infer_drive_type(monkeypatch):

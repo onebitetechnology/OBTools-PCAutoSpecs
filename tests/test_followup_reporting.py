@@ -101,9 +101,9 @@ def test_full_uploaded_memory_omits_module_details():
     specs = {'RAM':'8 GB installed - 7.7 GB usable - 67.2% used, 2.5 GB available',
              'RAMDetails':[{'size_gb':1, 'slot':f'Controller{i}', 'part_number':'K4U6E3S4AA-MGCR'} for i in range(8)]}
     html = ReportFormatter().format_diagnostic_note(specs)
-    assert 'Total Memory:' in html
+    assert 'Total Memory:' not in html and 'RAM:</strong> 8GB' in html
     assert 'Controller0' not in html and 'K4U6E3S4AA' not in html
-    assert '8 GB - 67.2% used, 2.5 GB available' in html
+    assert '8 GB - 67.2% used, 2.5 GB available' in ReportFormatter().format_detailed_report(specs)
 
 
 def test_legacy_synthetic_bad_status_does_not_override_explicit_smart_pass():
@@ -153,3 +153,27 @@ def test_actual_smart_collector_script(monkeypatch, used, smart_result, code, wa
     assert drive['status'] == ('Good' if smart_result == 'PASSED' else 'Bad')
     assert drive['health_percent'] == 100-used
     assert assess_smart_status(drive)['severity'] == want
+
+
+def test_ticket_header_and_local_only_product_sku():
+    from html import unescape
+    import re
+    from settings import APP_VERSION
+    formatter = ReportFormatter()
+    sku = 'LENOVO_MT_20NB_BU_SMB_FM_ThinkPad E590'
+    specs = {'_job_tech_name': 'Brendon', 'HPSpecific': {'system_sku': sku, 'system_family': 'ThinkPad'}}
+    full = formatter.format_diagnostic_note(specs)
+    overview = formatter.format_diagnostic_note(specs, upload_mode='overview')
+    local = formatter.format_detailed_report(specs)
+
+    def first_line(html):
+        return unescape(re.sub('<[^>]+>', '', html.split('<br>', 1)[0]))
+
+    assert first_line(full) == f'Version {APP_VERSION}. Uploaded by: Brendon'
+    assert first_line(formatter.format_diagnostic_note({})) == f'Version {APP_VERSION}'
+    assert first_line(overview) == f'System Overview: PC AutoSpec Version {APP_VERSION}. Uploaded by: Brendon'
+    assert first_line(local).startswith('Full Diagnostic Results: PC AutoSpec Version')
+    assert 'Product Family:' in full
+    for note in (full, overview):
+        assert 'Product SKU' not in note and sku not in note
+    assert 'Product SKU:' in local and sku in local

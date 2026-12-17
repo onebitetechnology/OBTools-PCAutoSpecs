@@ -8,6 +8,10 @@ from typing import Mapping
 
 _SENSITIVE_KEYS = (
     "api_key",
+    "apikey",
+    "usb_token",
+    "registration_token",
+    "device_token",
     "client_secret",
     "refresh_token",
     "access_token",

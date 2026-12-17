@@ -18,16 +18,17 @@ from PySide6.QtGui import QPalette, QColor, QDesktopServices
 
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QLineEdit,
-    QPushButton, QTextEdit, QCheckBox, QWidget, QApplication,
+    QPushButton, QToolButton, QTextEdit, QCheckBox, QWidget, QApplication,
     QScrollArea, QFrame, QProgressBar, QSizePolicy,
-    QMessageBox,
+    QMessageBox, QInputDialog,
     QComboBox,
     QListWidget,
     QListWidgetItem,
 )
 from theme import COLORS
+from scan_policy import DEVICE_TYPES
 from settings import (
-    APP_NAME, APP_VERSION, load_settings, save_settings, is_configured, DEFAULTS,
+    APP_NAME, APP_VERSION, load_settings, save_settings, is_configured, updates_enabled, portable_updates_enabled, DEFAULTS,
     SCAN_CATEGORIES, SCAN_CATEGORY_GROUPS,
     UPLOAD_SCOPE_CHOICES, DEFAULT_UPLOAD_SCOPE,
     UPLOAD_SCOPE_OVERVIEW, UPLOAD_SCOPE_FULL,
@@ -40,6 +41,82 @@ from updater import get_pending_update, launch_pending_update
 from workers import UpdateCheckWorker, UpdateDownloadWorker
 
 README_FILENAME = "PC AutoSpec Read Me.md"
+
+
+class HubTechnicians(QComboBox):
+    ready = Signal(str, object)
+
+    def __init__(self, parent, previous='', *, allow_local=False):
+        super().__init__(parent)
+        self._editing = False
+        self._received = False
+        self.local_only = False
+        self._allow_local = allow_local
+        self._previous = previous
+        self.addItem('Loading technicians…', None)
+        self.ready.connect(self._loaded)
+        self.setEnabled(False)
+        from threading import Thread
+        Thread(target=self._load, daemon=True, name='Staff Hub technicians').start()
+
+    def _load(self):
+        from hub_registration import read_technicians, RegistrationError
+        try:
+            result = read_technicians()
+        except (RegistrationError, OSError, ValueError):
+            result = ('', None)
+        try:
+            self.ready.emit(*result)
+        except RuntimeError:
+            pass  # The user closed the dialog.
+
+    def _loaded(self, identity, rows):
+        import hub_registration as hub
+        try:
+            if identity != hub._identity(hub._credential()):
+                rows = None
+        except hub.RegistrationError:
+            rows = None
+        self.clear()
+        if not rows and self._allow_local:
+            # The kit must still work offline. Typed names never authorize uploads.
+            self.local_only = True
+            self.setEditable(True)
+            self.setInsertPolicy(QComboBox.NoInsert)
+            self.lineEdit().setPlaceholderText("Type name for local scan")
+            self.setToolTip("Staff list unavailable. Type your name for Scan Only.")
+            self.setEnabled(True)
+            return
+        if not rows:
+            self.addItem('No technicians selected' if rows == {} else 'Staff list unavailable', None)
+            return
+        self._received = True
+        if self._editing:
+            self._previous = ''
+        sample = all(key.startswith('sample:') for key in rows)
+        self.addItem('Test technician (sample)' if sample else 'Choose technician', None)
+        names = list(rows.values())
+        for key, name in rows.items():
+            text = name if names.count(name) == 1 else f'{name} (…{key[-6:]})'
+            self.addItem(text, (key, name))
+            if key == self._previous:
+                self.setCurrentIndex(self.count()-1)
+        self.setEnabled(not self._editing)
+
+    def editing_report(self, modified):
+        self._editing = modified
+        self.setEnabled(self._received and not modified)
+        self.setToolTip('Undo report edits to change the technician.' if modified else '')
+
+    def technician_id(self):
+        entry = self.currentData()
+        return entry[0] if entry else ''
+
+    def text(self):
+        if self.local_only:
+            return self.currentText().strip()
+        entry = self.currentData()
+        return entry[1] if entry and not entry[0].startswith('sample:') else ''
 
 
 class ScreenFitDialog(QDialog):
@@ -119,6 +196,76 @@ def _checkmark_svg_path():
         tmp.close()
         _checkmark_svg_path._cached = tmp.name.replace('\\', '/')
     return _checkmark_svg_path._cached
+
+
+# Registration dialogs inherit different parent styles in Welcome and Settings.
+# Set both sides of each colour pair, including Windows' native button labels.
+_REGISTRATION_STYLE = """
+    QInputDialog, QMessageBox { background-color: #111827; color: #F9FAFB; }
+    QLabel { background: transparent; color: #F9FAFB; font-size: 10pt; }
+    QLineEdit {
+        background-color: #1F2937; color: #FFFFFF; border: 1px solid #94A3B8;
+        selection-background-color: #065F46; selection-color: #FFFFFF;
+        padding: 9px; border-radius: 6px;
+    }
+    QLineEdit:focus { border-color: #34D399; }
+    QPushButton {
+        background-color: #334155; color: #FFFFFF; border: 1px solid #64748B;
+        border-radius: 6px; padding: 8px 18px; font-weight: bold;
+    }
+    QPushButton:default { background-color: #047857; border-color: #10B981; }
+    QPushButton:hover { background-color: #475569; }
+    QPushButton:focus { border-color: #F9FAFB; }
+"""
+
+
+def scan_cancel_prompt(parent):
+    box = QMessageBox(parent)
+    box.setWindowTitle("Cancel scan?")
+    box.setText("Stop all diagnostics?")
+    box.setInformativeText("Partial results will be discarded. Nothing will be uploaded.")
+    box.setStyleSheet(_REGISTRATION_STYLE)
+    keep = box.addButton("Keep Testing", QMessageBox.ButtonRole.RejectRole)
+    cancel = box.addButton("Cancel Scan", QMessageBox.ButtonRole.DestructiveRole)
+    box.setDefaultButton(keep)
+    box.setEscapeButton(keep)
+    box.setWindowModality(Qt.WindowModality.ApplicationModal)
+    return box, cancel
+
+
+def _registration_code(parent):
+    prompt = QInputDialog(parent)
+    prompt.setWindowTitle("Register with Staff Hub")
+    prompt.setLabelText("One-time code from Staff Hub → Settings → PCAutoSpec")
+    prompt.setTextEchoMode(QLineEdit.EchoMode.Password)
+    prompt.setOkButtonText("Register")
+    prompt.setCancelButtonText("Cancel")
+    prompt.setMinimumWidth(440)
+    prompt.setStyleSheet(_REGISTRATION_STYLE)
+    try:
+        if prompt.exec() == QDialog.DialogCode.Accepted:
+            return prompt.textValue().strip()
+        return None
+    finally:
+        prompt.setTextValue("")
+        prompt.deleteLater()
+
+
+def _registration_message(parent, message, *, confirm=False):
+    box = QMessageBox(parent)
+    box.setWindowTitle("PCAutoSpec registration")
+    box.setTextFormat(Qt.PlainText)
+    box.setText(message)
+    box.setStyleSheet(_REGISTRATION_STYLE)
+    if confirm:
+        box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
+        box.setDefaultButton(QMessageBox.No)
+    else:
+        box.setStandardButtons(QMessageBox.Ok)
+    try:
+        return box.exec() == QMessageBox.Yes.value
+    finally:
+        box.deleteLater()
 
 
 _MSGBOX_STYLE = """
@@ -306,42 +453,56 @@ class RoundedProgressWidget(QWidget):
 
 # ─── Startup / Job Setup Dialog ──────────────────────────────────────
 
+def _style_scan_action(button):
+    style = (
+        "QPushButton {"
+        f"background-color: {COLORS['primary']}; "
+        "color: #032B22; "
+        "border: none; border-radius: 8px; padding: 0 22px; "
+        "font-weight: bold; font-size: 12px; }"
+        f"QPushButton:enabled:hover {{background-color: {COLORS['primary_light']};}}"
+        f"QPushButton:enabled:pressed {{background-color: {COLORS['primary_active']}; color: white;}}"
+        f"QPushButton:disabled {{background-color: {COLORS['card_border']}; color: {COLORS['text_secondary']};}}"
+    )
+    button.setFixedHeight(42)
+    button.setCursor(Qt.PointingHandCursor)
+    button.setStyleSheet(style)
+
+
 class StartupDialog(QDialog):
     """
     Shown at startup before every scan.
-    Tech enters: name, ticket ID (with confirmation), report type,
+    Tech enters: name, ticket ID (with confirmation),
     tech notes, and selects which test categories to run.
 
-    Attributes set on accept or skip:
+    Attributes set when starting a job:
         tech_name      (str)
         ticket_id      (str)   — raw number, e.g. "15108"
         ticket_info    (dict)  — from API, or {} if not confirmed
-        report_type    (str)   — "Initial Device Report" | "Final Device Report (Post Repair)"
         upload_scope   (str)   — "overview" | "full"
         tech_notes     (str)
         skip_categories (set)  — category keys NOT selected
-        skip_scan_requested (bool) — explicit request to leave without starting a scan
     """
 
-    REPORT_TYPE_INITIAL = "Initial Device Report"
-    REPORT_TYPE_FINAL   = "Final Device Report (Post Repair)"
     MIN_FIT_WIDTH = 640
-    MIN_FIT_HEIGHT = 480
+    MIN_FIT_HEIGHT = 284
 
     def __init__(self, parent=None, prefill_tech_name=""):
         super().__init__(parent)
         self.setWindowTitle("Job Setup")
+        completed = getattr(parent, '_completed_scan_at', None)
+        self.reuse_results = bool(completed)
         self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint, True)
 
-        # Result attributes (populated on accept or left as defaults on skip)
+        # Result attributes populated on acceptance.
         self.tech_name       = ""
         self.ticket_id       = ""
         self.ticket_info     = {}
-        self.report_type     = ""
         self.upload_scope    = DEFAULT_UPLOAD_SCOPE
         self.tech_notes      = ""
         self.skip_categories = set()
-        self.skip_scan_requested = False
+        self.device_type = ""
+        self.auto_upload = False
         self.quick_upload_requested = False
 
         self.setObjectName("jobSetupDialog")
@@ -349,24 +510,10 @@ class StartupDialog(QDialog):
             f"QDialog#jobSetupDialog {{ background-color: {COLORS['bg_root']}; }}"
         )
 
-        screen = self.screen() or QApplication.primaryScreen()
-        if screen:
-            available = screen.availableGeometry()
-            self.setMinimumSize(
-                min(self.MIN_FIT_WIDTH, available.width()),
-                min(self.MIN_FIT_HEIGHT, available.height()),
-            )
-            self.resize(
-                min(1320, max(860, available.width() - 80), available.width()),
-                min(1040, max(700, available.height() - 90), available.height()),
-            )
-            self.setMaximumSize(
-                max(self.MIN_FIT_WIDTH, available.width()),
-                max(self.MIN_FIT_HEIGHT, available.height()),
-            )
-        else:
-            self.setMinimumSize(self.MIN_FIT_WIDTH, self.MIN_FIT_HEIGHT)
-            self.resize(1120, 900)
+        available = self._available_geometry_for_current_display()
+        width = min(680, available.width() - 16) if available else 680
+        self.setMinimumSize(min(width, self.MIN_FIT_WIDTH), min(self.MIN_FIT_HEIGHT, available.height() - 48) if available else self.MIN_FIT_HEIGHT)
+        self.resize(width, self.MIN_FIT_HEIGHT)
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -374,6 +521,7 @@ class StartupDialog(QDialog):
 
         # ── Header ────────────────────────────────────────────────
         header = FitToDisplayHeader()
+        header.setAttribute(Qt.WA_StyledBackground, True)
         header.setFixedHeight(54)
         header.setStyleSheet(f"background-color: {COLORS['header_bg']};")
         header.double_clicked.connect(self._fit_to_display)
@@ -384,8 +532,27 @@ class StartupDialog(QDialog):
             f"color: {COLORS['header_text']}; font-size: 13px; font-weight: bold;")
         h_layout.addWidget(title_lbl)
         h_layout.addStretch()
-        hint = QLabel(f"v{APP_VERSION}  —  Enter details before starting the scan")
-        hint.setStyleSheet(f"color: {COLORS['text_tertiary']}; font-size: 9pt;")
+        hint = QLabel(f"Scan completed at {completed}" if completed else f"v{APP_VERSION}")
+        inventory = getattr(parent, '_inventory', None)
+        if inventory:
+            def update_inventory():
+                count, kind, done = inventory.progress()
+                # Only exact chassis results qualify. Never replace a technician's choice.
+                if (kind in DEVICE_TYPES and self._device_choice.currentIndex() < 0
+                        and not self._device_choice.view().isVisible()):
+                    self._device_choice.setCurrentText(kind)
+                if done and not count:
+                    hint.setText("Hardware details unavailable")
+                else:
+                    status = "Ready" if done else "Detecting hardware…"
+                    detail = "detail" if count == 1 else "details"
+                    hint.setText(f"{status}  ·  {count} {detail}")
+                if done and not self._device_choice.view().isVisible():
+                    timer.stop()
+            timer = QTimer(self)
+            timer.timeout.connect(update_inventory)
+            self.finished.connect(lambda *_: timer.stop())
+        hint.setStyleSheet(f"color: {COLORS['text_secondary']}; font-size: 9pt;")
         h_layout.addWidget(hint)
         outer.addWidget(header)
 
@@ -400,7 +567,7 @@ class StartupDialog(QDialog):
         body = QWidget()
         body_layout = QVBoxLayout(body)
         body_layout.setContentsMargins(24, 20, 24, 20)
-        body_layout.setSpacing(16)
+        body_layout.setSpacing(12)
         scroll.setWidget(body)
 
         # Helper: section label style
@@ -419,16 +586,26 @@ class StartupDialog(QDialog):
         )
 
         # ── Tech Name / Selector ──────────────────────────────────
-        s = load_settings()
         tech_names = get_tech_names()
-        tech_header_row = QHBoxLayout()
-        tech_header_row.setContentsMargins(0, 0, 0, 0)
-        tech_header_row.addWidget(_section_lbl("Technician"))
-        tech_header_row.addStretch()
-        # Manage Techs moved to Settings dialog
-        body_layout.addLayout(tech_header_row)
+        fields = QGridLayout()
+        fields.setHorizontalSpacing(16)
+        fields.setVerticalSpacing(7)
+        fields.setColumnStretch(0, 3)
+        fields.setColumnStretch(1, 2)
+        fields.setColumnStretch(2, 2)
+        self._tech_label = _section_lbl("Technician required")
+        fields.addWidget(self._tech_label, 0, 0)
+        fields.addWidget(_section_lbl("Ticket number"), 0, 1)
+        body_layout.addLayout(fields)
 
-        if tech_names:
+        from settings import uses_staff_hub
+        if uses_staff_hub():
+            self._name_input = HubTechnicians(self, allow_local=True)
+            self._name_input.setFixedHeight(36)
+            fields.addWidget(self._name_input, 1, 0)
+            self._name_combo = None
+            self._tech_mode = 'hub'
+        elif tech_names:
             # Dropdown — techs are configured
             self._name_combo = QComboBox()
             self._name_combo.setFixedHeight(36)
@@ -441,183 +618,99 @@ class StartupDialog(QDialog):
             )
             for name in tech_names:
                 self._name_combo.addItem(name)
-            # Pre-select last used tech
-            last = prefill_tech_name or s.get('last_tech_name', '')
-            if last in tech_names:
-                self._name_combo.setCurrentText(last)
-            body_layout.addWidget(self._name_combo)
+            self._name_combo.setPlaceholderText("Choose technician")
+            self._name_combo.setCurrentIndex(-1)
+            fields.addWidget(self._name_combo, 1, 0)
             self._name_input = None  # not used in dropdown mode
             self._tech_mode = 'combo'
         else:
             # Free text — no techs configured yet
             self._name_input = QLineEdit()
-            self._name_input.setPlaceholderText("Your first name  (add techs via ⚙ Settings → Manage Techs)")
+            self._name_input.setPlaceholderText("Your first name")
             self._name_input.setFixedHeight(36)
             self._name_input.setStyleSheet(input_style)
-            self._name_input.setText(prefill_tech_name or s.get('last_tech_name', ''))
-            body_layout.addWidget(self._name_input)
+            fields.addWidget(self._name_input, 1, 0)
             self._name_combo = None
             self._tech_mode = 'text'
 
-        # ── Ticket ID + Confirm ───────────────────────────────────
-        body_layout.addWidget(_section_lbl("Ticket ID  (optional — can be entered at upload)"))
-        ticket_row = QHBoxLayout()
-        ticket_row.setSpacing(8)
         self._ticket_input = QLineEdit()
-        self._ticket_input.setPlaceholderText("e.g. 15108  or  T-15108")
+        self._ticket_input.setPlaceholderText("Optional for local scans")
         self._ticket_input.setFixedHeight(36)
         self._ticket_input.setStyleSheet(input_style)
         self._ticket_input.textChanged.connect(self._on_ticket_text_changed)
-        ticket_row.addWidget(self._ticket_input, 1)
-
-        self._confirm_btn = QPushButton("Confirm Ticket")
-        self._confirm_btn.setFixedHeight(36)
-        self._confirm_btn.setEnabled(False)
-        self._confirm_btn.setCursor(Qt.PointingHandCursor)
-        self._confirm_btn.setStyleSheet(
-            f"background-color: {COLORS['primary']}; color: white; "
-            "border: none; border-radius: 6px; font-weight: bold; padding: 0 16px;")
-        self._confirm_btn.clicked.connect(self._on_confirm_ticket)
-        ticket_row.addWidget(self._confirm_btn)
-        body_layout.addLayout(ticket_row)
-
-        # Ticket status label (shows customer/device after confirmation)
-        self._ticket_status = QLabel("")
+        fields.addWidget(self._ticket_input, 1, 1)
+        self._ticket_status = QLabel()
+        self._ticket_status.setStyleSheet(f"color: {COLORS['warning']};")
         self._ticket_status.setWordWrap(True)
-        self._ticket_status.setStyleSheet(
-            f"color: {COLORS['text_secondary']}; font-size: 9pt;")
+        self._ticket_status.setTextFormat(Qt.PlainText)
+        self._ticket_status.hide()
         body_layout.addWidget(self._ticket_status)
 
-        # ── Report Type ───────────────────────────────────────────
-        body_layout.addWidget(_section_lbl("Report Type  ✱ Required"))
+        self._device_label = _section_lbl("")
+        fields.addWidget(self._device_label, 0, 2)
+        self._device_choice = QComboBox()
+        self._device_choice.setAccessibleName("Device type")
+        self._device_choice.setPlaceholderText("Select type")
+        self._device_choice.addItems(DEVICE_TYPES)
+        self._device_choice.setCurrentIndex(-1)
+        self._device_choice.setMinimumWidth(143)
+        self._device_choice.setFixedHeight(36)
+        self._device_choice.setToolTip("Desktop and Mini PC skip display, webcam, keyboard and battery checks.")
 
-        # Large toggle-style buttons — much more obvious than radio buttons
-        _btn_base = (
-            "QPushButton {"
-            "  border: 2px solid #374151;"
-            "  border-radius: 8px;"
-            "  padding: 12px 20px;"
-            "  font-size: 11pt;"
-            "  font-weight: bold;"
-            "  text-align: center;"
-            "  color: #9CA3AF;"
-            "  background-color: #1F2937;"
-            "}"
-            "QPushButton:hover {"
-            "  border-color: #6B7280;"
-            "  color: #D1D5DB;"
-            "  background-color: #374151;"
-            "}"
-        )
-        _btn_selected = (
-            "QPushButton {"
-            "  border: 2px solid #10B981;"
-            "  border-radius: 8px;"
-            "  padding: 12px 20px;"
-            "  font-size: 11pt;"
-            "  font-weight: bold;"
-            "  text-align: center;"
-            "  color: #ffffff;"
-            "  background-color: #065F46;"
-            "}"
-        )
-
-        toggle_row = QHBoxLayout()
-        toggle_row.setSpacing(12)
-
-        self._radio_initial = QPushButton("🔍  Initial Device Report")
-        self._radio_initial.setCheckable(True)
-        self._radio_initial.setFixedHeight(56)
-        self._radio_initial.setStyleSheet(_btn_base)
-
-        self._radio_final = QPushButton("✅  Final Device Report (Post Repair)")
-        self._radio_final.setCheckable(True)
-        self._radio_final.setFixedHeight(56)
-        self._radio_final.setStyleSheet(_btn_base)
-
-        # Store styles for toggling
-        self._rtype_base = _btn_base
-        self._rtype_selected = _btn_selected
-
-        def _select_initial():
-            self._radio_initial.setChecked(True)
-            self._radio_final.setChecked(False)
-            self._radio_initial.setStyleSheet(_btn_selected)
-            self._radio_final.setStyleSheet(_btn_base)
-            self._report_type_warning.setVisible(False)
-
-        def _select_final():
-            self._radio_final.setChecked(True)
-            self._radio_initial.setChecked(False)
-            self._radio_final.setStyleSheet(_btn_selected)
-            self._radio_initial.setStyleSheet(_btn_base)
-            self._report_type_warning.setVisible(False)
-
-        self._radio_initial.clicked.connect(_select_initial)
-        self._radio_final.clicked.connect(_select_final)
-
-        toggle_row.addWidget(self._radio_initial)
-        toggle_row.addWidget(self._radio_final)
-        body_layout.addLayout(toggle_row)
-
-        self._report_type_warning = QLabel("⚠  Please select a report type before starting")
-        self._report_type_warning.setStyleSheet("color: #EF4444; font-size: 9pt;")
-        self._report_type_warning.setVisible(False)
-        body_layout.addWidget(self._report_type_warning)
-
-        # ── Upload Scope ────────────────────────────────────────
-        body_layout.addWidget(_section_lbl("Upload Content"))
-
-        upload_row = QHBoxLayout()
-        upload_row.setSpacing(12)
-
-        self._upload_overview_btn = QPushButton("Upload System Overview only")
-        self._upload_overview_btn.setCheckable(True)
-        self._upload_overview_btn.setFixedHeight(50)
-        self._upload_overview_btn.setStyleSheet(_btn_base)
-
-        self._upload_full_btn = QPushButton("Upload full results")
-        self._upload_full_btn.setCheckable(True)
-        self._upload_full_btn.setFixedHeight(50)
-        self._upload_full_btn.setStyleSheet(_btn_base)
-
-        def _select_upload_scope(scope):
-            overview_selected = scope == UPLOAD_SCOPE_OVERVIEW
-            self._upload_overview_btn.setChecked(overview_selected)
-            self._upload_full_btn.setChecked(not overview_selected)
-            self._upload_overview_btn.setStyleSheet(
-                _btn_selected if overview_selected else _btn_base)
-            self._upload_full_btn.setStyleSheet(
-                _btn_selected if not overview_selected else _btn_base)
-            self.upload_scope = scope
+        def device_changed(index):
+            missing = index < 0
+            color = COLORS['warning'] if missing else COLORS['text_secondary']
+            self._device_label.setText("Device required" if missing else "Device")
+            self._device_label.setStyleSheet(f"color: {color}; font-size: 10pt; font-weight: bold;")
+            self._device_choice.setStyleSheet(input_style + (f"border-color: {color};" if missing else ""))
             self._refresh_start_button()
 
-        self._upload_overview_btn.clicked.connect(
-            lambda: _select_upload_scope(UPLOAD_SCOPE_OVERVIEW))
-        self._upload_full_btn.clicked.connect(
-            lambda: _select_upload_scope(UPLOAD_SCOPE_FULL))
-        _select_upload_scope(DEFAULT_UPLOAD_SCOPE)
+        self._device_choice.currentIndexChanged.connect(device_changed)
+        fields.addWidget(self._device_choice, 1, 2)
 
-        upload_row.addWidget(self._upload_overview_btn)
-        upload_row.addWidget(self._upload_full_btn)
-        body_layout.addLayout(upload_row)
-
-        upload_hint = QLabel(
-            "System Overview only uploads OS, CPU, RAM, and drive capacity usage. "
-            "Full results uploads the complete diagnostic report."
-        )
-        upload_hint.setWordWrap(True)
-        upload_hint.setStyleSheet(
-            f"color: {COLORS['text_secondary']}; font-size: 9pt;")
-        body_layout.addWidget(upload_hint)
+        options_row = QHBoxLayout()
+        self._more = QToolButton()
+        self._more.setText("More options")
+        self._more.setCheckable(True)
+        self._more.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self._more.setArrowType(Qt.RightArrow)
+        self._more.setCursor(Qt.PointingHandCursor)
+        self._more.setStyleSheet(f"""
+            QToolButton {{ color: {COLORS['text_primary']}; background: transparent;
+                           border: 1px solid transparent; border-radius: 4px; font-weight: bold; }}
+            QToolButton:hover {{ color: {COLORS['primary_light']}; }}
+            QToolButton:focus {{ border-color: {COLORS['primary']}; }}
+        """)
+        options_row.addWidget(self._more)
+        options_row.addStretch()
+        self._options_summary = QLabel()
+        self._options_summary.setStyleSheet(f"color: {COLORS['text_secondary']}; font-size: 9pt;")
+        options_row.addWidget(self._options_summary)
+        self._rescan = QCheckBox("Run new scan")
+        self._rescan.setVisible(bool(completed))
+        options_row.addWidget(self._rescan)
+        body_layout.addLayout(options_row)
+        self._setup_scroll = scroll
+        self._compact_height = self.height()
+        self._advanced = QWidget()
+        body_layout.addWidget(self._advanced)
+        self._advanced.hide()
+        body_layout.addStretch()
+        body_layout = QVBoxLayout(self._advanced)
+        body_layout.setContentsMargins(0, 0, 0, 0)
+        body_layout.setSpacing(10)
+        self._overview = QPushButton("Upload overview only")
+        self._overview.setObjectName("secondary")
+        self._overview.setCursor(Qt.PointingHandCursor)
+        self._overview.setToolTip("Confirm a ticket and upload basic system details without running the tests.")
+        self._overview.clicked.connect(lambda: self._on_start(upload=True, overview=True))
 
         # ── Tech Notes ────────────────────────────────────────────
-        body_layout.addWidget(_section_lbl(
-            "Tech Notes  (optional — also editable at upload time)"))
         self._notes_input = QTextEdit()
         self._notes_input.setPlaceholderText(
-            "e.g. customer reports slow startup, cracked hinge, fan noise...")
-        self._notes_input.setFixedHeight(72)
+            "Technician notes (optional)")
+        self._notes_input.setAccessibleName("Technician notes")
+        self._notes_input.setFixedHeight(54)
         self._notes_input.setStyleSheet(
             f"background-color: {COLORS['console_bg']}; "
             f"color: {COLORS['console_text']}; "
@@ -625,27 +718,25 @@ class StartupDialog(QDialog):
             "border-radius: 6px; padding: 8px; font-size: 10pt;")
         body_layout.addWidget(self._notes_input)
 
-        # ── Test Categories ───────────────────────────────────────
-        body_layout.addWidget(_section_lbl(
-            "Tests to Run  (basic system info is always collected)"))
-
-        bulk_row = QHBoxLayout()
+        self._scan_options = QWidget()
+        body_layout.addWidget(self._scan_options)
+        bulk_row = QHBoxLayout(self._scan_options)
+        bulk_row.setContentsMargins(0, 0, 0, 0)
         bulk_row.setSpacing(8)
-
-        select_all_btn = QPushButton("Select All")
-        select_all_btn.setObjectName("secondary")
-        select_all_btn.setCursor(Qt.PointingHandCursor)
-        select_all_btn.clicked.connect(lambda: self._set_all_categories(True))
-        bulk_row.addWidget(select_all_btn)
-
-        deselect_all_btn = QPushButton("Deselect All")
-        deselect_all_btn.setObjectName("secondary")
-        deselect_all_btn.setCursor(Qt.PointingHandCursor)
-        deselect_all_btn.clicked.connect(lambda: self._set_all_categories(False))
-        bulk_row.addWidget(deselect_all_btn)
-
+        bulk_row.addWidget(self._overview)
         bulk_row.addStretch()
-        body_layout.addLayout(bulk_row)
+        for text, checked in (("Select All", True), ("Deselect All", False)):
+            button = QPushButton(text)
+            button.setObjectName("secondary")
+            button.setCursor(Qt.PointingHandCursor)
+            button.clicked.connect(lambda _, value=checked: self._set_all_categories(value))
+            bulk_row.addWidget(button)
+
+        self._tests = QWidget()
+        body_layout.addWidget(self._tests)
+        body_layout = QVBoxLayout(self._tests)
+        body_layout.setContentsMargins(0, 0, 0, 0)
+        body_layout.setSpacing(7)
 
         self._category_checks = {}
         checkbox_style = f"""
@@ -671,28 +762,40 @@ class StartupDialog(QDialog):
             }}
         """
 
+        # Share column widths across groups. Use two columns for larger system fonts.
+        groups = []
         for group_name, categories in SCAN_CATEGORY_GROUPS:
-            group_lbl = QLabel(group_name)
-            group_lbl.setStyleSheet(
-                f"color: {COLORS['text_tertiary']}; font-size: 9pt; font-weight: bold;")
-            body_layout.addWidget(group_lbl)
-
+            body_layout.addWidget(_section_lbl(group_name))
             grid = QGridLayout()
-            grid.setHorizontalSpacing(20)
-            grid.setVerticalSpacing(10)
-
-            for index, (key, label) in enumerate(categories):
-                cb = QCheckBox(label)
+            grid.setHorizontalSpacing(10)
+            grid.setVerticalSpacing(6)
+            checks = []
+            for key, label in categories:
+                if key == "internet_speed":
+                    label += " (≤64 MB)"
+                cb = QCheckBox(label.replace("&", "&&"))
                 cb.setChecked(True)
                 cb.setStyleSheet(checkbox_style)
                 self._category_checks[key] = cb
-                row = index // 2
-                col = index % 2
-                grid.addWidget(cb, row, col)
-
+                checks.append(cb)
+            groups.append((grid, checks))
             body_layout.addLayout(grid)
 
-        body_layout.addStretch()
+        speed = self._category_checks['internet_speed']
+        speed.setToolTip("Cloudflare download and upload test. Up to 64 MB of test data. Uncheck on metered connections.")
+        network = self._category_checks['network']
+        network.toggled.connect(speed.setEnabled)
+
+        widths = [max(cb.sizeHint().width() for _, checks in groups
+                      for cb in checks[col::3]) for col in range(3)]
+        columns = 3 if sum(widths) + 20 <= self.minimumWidth() - 68 else 2
+        for grid, checks in groups:
+            for col in range(columns):
+                if columns == 3:
+                    grid.setColumnMinimumWidth(col, widths[col])
+                grid.setColumnStretch(col, 1)
+            for index, cb in enumerate(checks):
+                grid.addWidget(cb, index // columns, index % columns)
 
         # ── Bottom action bar ─────────────────────────────────────
         footer = QFrame()
@@ -710,25 +813,75 @@ class StartupDialog(QDialog):
         btn_row.setContentsMargins(24, 14, 24, 14)
         btn_row.setSpacing(10)
 
-        self._skip_btn = QPushButton("Skip, Don't Scan")
-        self._skip_btn.setFixedHeight(42)
-        self._skip_btn.setCursor(Qt.PointingHandCursor)
-        self._skip_btn.clicked.connect(self._on_skip)
-        btn_row.addWidget(self._skip_btn)
-
-        btn_row.addStretch()
-
-        self._start_btn = QPushButton("Start Scan  ▶")
-        self._start_btn.setFixedHeight(42)
-        self._start_btn.setMinimumWidth(320)
-        self._start_btn.setCursor(Qt.PointingHandCursor)
-        self._start_btn.clicked.connect(self._on_start)
-        btn_row.addWidget(self._start_btn)
+        self._scan_only = QPushButton("Scan Only")
+        self._scan_only.setToolTip("Run the selected tests and review results before any upload.")
+        self._scan_only.clicked.connect(lambda: self._on_start(upload=False))
+        self._start_btn = QPushButton("Scan && Upload")
+        self._start_btn.setToolTip("Confirm the ticket, run the selected tests and upload automatically.")
+        self._start_btn.clicked.connect(lambda: self._on_start(upload=True))
+        for button in (self._scan_only, self._start_btn):
+            _style_scan_action(button)
+            btn_row.addWidget(button, 1)
 
         outer.addWidget(footer, 0)
         footer.raise_()
-        self._apply_job_setup_button_styles()
+        for button in self.findChildren(QPushButton):
+            button.setAutoDefault(False)
+        if completed:
+            self._device_choice.setCurrentText(parent._device_type)
+            self._notes_input.setPlainText(parent._job_tech_notes)
+            self._rescan.toggled.connect(self._change_scan_mode)
+            self._change_scan_mode(False)
+        device_changed(self._device_choice.currentIndex())
+        if inventory:
+            timer.start(250)
+            update_inventory()
+        self._tech_field = self._name_combo if self._name_combo is not None else self._name_input
+        self._tech_field.setAccessibleName("Technician required")
+        changed = (self._tech_field.currentTextChanged if isinstance(self._tech_field, QComboBox)
+                   else self._tech_field.textChanged)
+        changed.connect(self._refresh_start_button)
+        self._tech_field.setFocus()
+        self._more.toggled.connect(self._toggle_options)
+        for check in self._category_checks.values():
+            check.toggled.connect(self._refresh_start_button)
         self._refresh_start_button()
+
+    def _change_scan_mode(self, rescan):
+        self.reuse_results = not rescan
+        self._device_choice.setEnabled(rescan)
+        if not rescan:
+            self._device_choice.setCurrentText(self.parent()._device_type)
+        for widget in (self._scan_only, self._scan_options, self._tests):
+            widget.setVisible(rescan)
+        self._start_btn.setText("Scan && Upload" if rescan else "Upload Existing Results")
+        self._start_btn.setToolTip("Run the selected tests and upload to the confirmed ticket."
+                                   if rescan else "Upload the completed scan without repeating tests.")
+        self._refresh_start_button()
+        if self._more.isChecked():
+            self._more.setChecked(False)
+
+    def _toggle_options(self, expanded):
+        self._more.setArrowType(Qt.DownArrow if expanded else Qt.RightArrow)
+        if expanded:
+            self._compact_height = self.height()
+        self._advanced.setVisible(expanded)
+        self._refresh_start_button()
+        self._setup_scroll.verticalScrollBar().setValue(0)
+        rect = self._fit_rect_for_current_display()
+        if rect is None or self.isMaximized():
+            return
+
+        # Resize only the bottom edge. The scroll area handles overflow while
+        # the action bar stays visible, even on a monitor with a negative origin.
+        room = rect.bottom() - self.geometry().top() + 1
+        height = self._compact_height
+        if expanded:
+            body = self._setup_scroll.widget()
+            body.layout().activate()
+            chrome = self.height() - self._setup_scroll.viewport().height()
+            height = max(height, body.sizeHint().height() + chrome)
+        self.resize(self.width(), min(height, room))
 
     def _available_geometry_for_current_display(self):
         """Return the work area for the screen the dialog is currently on."""
@@ -791,15 +944,10 @@ class StartupDialog(QDialog):
     # ── Ticket handling ───────────────────────────────────────────
 
     def _on_ticket_text_changed(self, text):
-        has_text = len(text.strip()) > 0
-        self._confirm_btn.setEnabled(has_text)
-        # Reset confirmation if text changes after a confirm
-        if self.ticket_info:
-            self.ticket_info = {}
-            self.ticket_id   = ""
-            self._ticket_status.setText("")
-            self._ticket_status.setStyleSheet(
-                f"color: {COLORS['text_secondary']}; font-size: 9pt;")
+        self.ticket_info = {}
+        self.ticket_id = ""
+        self._ticket_status.hide()
+        self._refresh_start_button()
 
     def _on_confirm_ticket(self):
         """Fetch ticket from RepairDesk and show customer/device confirmation."""
@@ -810,16 +958,15 @@ class StartupDialog(QDialog):
         # Strip any leading dashes
         ticket_num = ticket_num.lstrip("-")
 
-        self._confirm_btn.setEnabled(False)
-        self._confirm_btn.setText("Confirming...")
+        self._ticket_status.show()
         self._ticket_status.setText("Looking up ticket...")
         self._ticket_status.setStyleSheet(
             f"color: {COLORS['text_secondary']}; font-size: 9pt;")
-        QApplication.processEvents()
+        self._ticket_status.repaint()
 
         try:
-            api = RepairDeskAPI()
-            info = api.get_ticket_customer(ticket_num)
+            from hub_registration import ticket_api
+            info = ticket_api().get_ticket_customer(ticket_num)
 
             customer = info.get('customer_name', 'Unknown')
             device   = info.get('device', '')
@@ -846,17 +993,10 @@ class StartupDialog(QDialog):
                 self._ticket_status.setText(f"✓  {msg}")
                 self._ticket_status.setStyleSheet(
                     f"color: {COLORS['success']}; font-size: 9pt; font-weight: bold;")
-                self._confirm_btn.setText("✓ Confirmed")
-                self._confirm_btn.setEnabled(False)
-                self._confirm_btn.setStyleSheet(
-                    f"background-color: {COLORS['success']}; color: white; "
-                    "border: none; border-radius: 6px; font-weight: bold; padding: 0 16px;")
             else:
                 self._ticket_status.setText("Not confirmed — enter a different ticket number")
                 self._ticket_status.setStyleSheet(
                     f"color: {COLORS['warning']}; font-size: 9pt;")
-                self._confirm_btn.setText("Confirm Ticket")
-                self._confirm_btn.setEnabled(True)
                 self.ticket_info = {}
                 self.ticket_id   = ""
             self._refresh_start_button()
@@ -865,8 +1005,6 @@ class StartupDialog(QDialog):
             self._ticket_status.setText(f"⚠ Could not look up ticket: {e}")
             self._ticket_status.setStyleSheet(
                 f"color: {COLORS['warning']}; font-size: 9pt;")
-            self._confirm_btn.setText("Confirm Ticket")
-            self._confirm_btn.setEnabled(True)
             self._refresh_start_button()
 
     # ── Manage Techs ─────────────────────────────────────────────
@@ -883,6 +1021,7 @@ class StartupDialog(QDialog):
                 self._name_combo.clear()
                 for name in tech_names:
                     self._name_combo.addItem(name)
+                self._name_combo.setCurrentIndex(-1)
                 if current in tech_names:
                     self._name_combo.setCurrentText(current)
             elif self._tech_mode == 'text' and self._name_input:
@@ -903,98 +1042,95 @@ class StartupDialog(QDialog):
             self.tech_name = self._name_input.text().strip()
         else:
             self.tech_name = ""  
-        self.tech_notes  = self._notes_input.toPlainText().strip()
-        self.report_type = (
-            self.REPORT_TYPE_INITIAL if self._radio_initial.isChecked() else
-            self.REPORT_TYPE_FINAL   if self._radio_final.isChecked() else
-            ""
-        )
-        self.upload_scope = (
-            UPLOAD_SCOPE_OVERVIEW if self._upload_overview_btn.isChecked()
-            else UPLOAD_SCOPE_FULL
-        )
+        self.tech_notes = self._notes_input.toPlainText().strip()
+        if not self.ticket_info:
+            self.ticket_id = re.sub(r"^T-", "", self._ticket_input.text().strip(), flags=re.I)
         self.quick_upload_requested = self.upload_scope == UPLOAD_SCOPE_OVERVIEW
         if self.quick_upload_requested:
             self.skip_categories = set(self._category_checks.keys())
         else:
             self.skip_categories = {
                 key for key, cb in self._category_checks.items()
-                if not cb.isChecked()
+                if not cb.isChecked() or not cb.isEnabled()
             }
-        # Save tech name for next session
-        if self.tech_name:
-            s = load_settings()
+        self.device_type = self._device_choice.currentText()
+        s = load_settings()
+        if self._tech_mode == 'hub':
+            self.tech_id = self._name_input.technician_id()
+            # Keep the same-job ID in memory across both beta.57 and beta.58.
+            owner = self.parent()
+            if owner is not None and hasattr(owner, '_job_tech_name'):
+                owner._job_tech_id = self.tech_id
+                owner._job_tech_name = self.tech_name
+        elif self.tech_name:
             s['last_tech_name'] = self.tech_name
-            save_settings(s)
+        save_settings(s)
 
     def _set_all_categories(self, checked):
         """Select or deselect all diagnostic category checkboxes."""
         for checkbox in self._category_checks.values():
             checkbox.setChecked(checked)
 
-    def _apply_job_setup_button_styles(self):
-        self._skip_btn.setStyleSheet(
-            f"background-color: {COLORS['card_bg']}; "
-            f"color: {COLORS['text_primary']}; "
-            f"border: 1px solid {COLORS['card_border']}; "
-            "border-radius: 8px; padding: 0 18px; font-weight: bold; font-size: 12px;"
-        )
-        self._start_btn.setStyleSheet(
-            f"background-color: {COLORS['primary']}; "
-            f"color: {COLORS['text_white']}; "
-            "border: none; border-radius: 8px; padding: 0 22px; "
-            "font-weight: bold; font-size: 12px;"
-        )
+    def _tech_ready(self, upload=False):
+        if self._tech_mode == 'combo':
+            return bool(self._name_combo.currentText().strip())
+        if self._tech_mode == 'hub':
+            if self._name_input.local_only:
+                return not upload and bool(self._name_input.text())
+            return bool(self._name_input.technician_id()) and (not upload or bool(self._name_input.text()))
+        return bool(self._name_input.text().strip())
 
     def _refresh_start_button(self):
-        """Update primary action wording based on upload mode and ticket confirmation."""
-        if not hasattr(self, '_start_btn'):
+        # Enter follows the ticket field. An upload always requires a separate confirmation.
+        ticket = self._ticket_input.text().strip()
+        device_ready = self._device_choice.currentText() in DEVICE_TYPES
+        ready = self._tech_ready()
+        local = ready and not self._tech_ready(upload=True)
+        self._tech_label.setText("Tech (scan only)" if local else
+                                 "Technician" if ready else "Technician required")
+        color = COLORS['text_secondary'] if ready else COLORS['warning']
+        self._tech_label.setStyleSheet(f"color: {color}; font-size: 10pt; font-weight: bold;")
+        can_upload = device_ready and self._tech_ready(upload=True) and self._has_ticket_number()
+        self._scan_only.setEnabled(not self.reuse_results and device_ready and ready)
+        self._start_btn.setEnabled(can_upload)
+        self._overview.setEnabled(not self.reuse_results and can_upload)
+        self._scan_only.setDefault(not self.reuse_results and not ticket and ready and device_ready)
+        self._start_btn.setDefault(can_upload)
+        count = sum(check.isChecked() and check.isEnabled() for check in self._category_checks.values())
+        summary = "Notes and tests"
+        if self._more.isChecked() or count != len(self._category_checks):
+            summary = "1 test selected" if count == 1 else f"{count} tests selected"
+        self._options_summary.setText("Notes" if self.reuse_results else summary)
+
+    def _has_ticket_number(self):
+        return bool(re.fullmatch(r"(?:T-?)?[0-9]{1,15}", self._ticket_input.text().strip(), re.I))
+
+    def _on_start(self, *, upload, overview=False):
+        if self.reuse_results and (not upload or overview):
             return
-
-        if self.upload_scope == UPLOAD_SCOPE_OVERVIEW:
-            if self.ticket_info:
-                self._start_btn.setText("Quick Upload System Details  ▶")
-            else:
-                self._start_btn.setText("Confirm Ticket to Quick Upload  ▶")
-        else:
-            self._start_btn.setText("Start Full Scan  ▶")
-        self._apply_job_setup_button_styles()
-
-    # ── Button handlers ───────────────────────────────────────────
-
-    def _on_start(self):
-        """Validate report type then accept."""
-        self.skip_scan_requested = False
-
-        if self.upload_scope == UPLOAD_SCOPE_OVERVIEW:
-            # Quick-upload path should be lightweight: assume an initial report
-            # unless the tech explicitly chose the final-report option.
-            if not self._radio_initial.isChecked() and not self._radio_final.isChecked():
-                self._radio_initial.click()
-
-            # If a ticket number was entered but not manually confirmed yet,
-            # treat the quick-upload action as the confirmation trigger.
-            if not self.ticket_info and self._ticket_input.text().strip():
-                self._on_confirm_ticket()
-
-            if not self.ticket_info:
-                self._ticket_status.setText("⚠ Enter and confirm a ticket to quick-upload system details")
-                self._ticket_status.setStyleSheet(
-                    f"color: {COLORS['warning']}; font-size: 9pt;")
+        if not self._tech_ready(upload):
+            self._tech_field.setFocus()
+            return
+        if self._device_choice.currentText() not in DEVICE_TYPES:
+            self._device_choice.setFocus()
+            return
+        if upload:
+            if not self._has_ticket_number():
+                self._ticket_status.setText("Enter a ticket number to upload.")
+                self._ticket_status.show()
+                self._ticket_input.setFocus()
                 return
-        elif not self._radio_initial.isChecked() and not self._radio_final.isChecked():
-            self._report_type_warning.setVisible(True)
-            return
-
-        self._report_type_warning.setVisible(False)
+            self._on_confirm_ticket()
+            if not self._tech_ready(upload=True):
+                self._tech_field.setFocus()
+                return
+            if not self.ticket_info:
+                self._ticket_input.setFocus()
+                return
+        self.upload_scope = UPLOAD_SCOPE_OVERVIEW if overview else UPLOAD_SCOPE_FULL
+        self.auto_upload = upload and not overview
         self._collect_results()
         self.accept()
-
-    def _on_skip(self):
-        """Dismiss without starting a scan."""
-        self.skip_scan_requested = True
-        self._collect_results()
-        self.reject()
 
 
 class KeyboardTestKeyButton(QPushButton):
@@ -1127,7 +1263,7 @@ class KeyboardTestDialog(ScreenFitDialog):
             "Press each standard key once. Keys start grey, turn green after one clean press, and only turn red for near-instant duplicate bounce/ghost presses. "
             "When you finish, click Complete Keyboard Test to highlight anything that never registered.\n\n"
             "Click any key to reset it back to grey. Double-click a key to mark it as not present on this keyboard. "
-            "Function-row keys shown here are optional and will not fail the test if they are absent or remapped by the OEM."
+            "Function keys are optional. After five minutes without a keypress, the keyboard test is skipped."
         )
         instructions.setWordWrap(True)
         instructions.setStyleSheet(
@@ -1194,7 +1330,20 @@ class KeyboardTestDialog(ScreenFitDialog):
 
         btn_row = QHBoxLayout()
         btn_row.setContentsMargins(16, 10, 16, 10)
-        btn_row.addStretch()
+        self._scan_status = QLabel()
+        self._scan_status.setStyleSheet(f"color: {COLORS['text_secondary']};")
+        self._scan_status.setMinimumWidth(0)
+        self._scan_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self._scan_status.setWordWrap(True)
+        self._scan_status.hide()
+        btn_row.addWidget(self._scan_status, 1)
+        self._cancel_stress = QPushButton("Stop CPU test")
+        self._cancel_stress.setObjectName("secondary")
+        self._cancel_stress.setFocusPolicy(Qt.NoFocus)
+        self._cancel_stress.setAutoDefault(False)
+        self._cancel_stress.clicked.connect(self._request_stress_stop)
+        self._cancel_stress.hide()
+        btn_row.addWidget(self._cancel_stress)
 
         self._skip_btn = QPushButton("Skip / Close")
         self._skip_btn.setObjectName("secondary")
@@ -1204,14 +1353,33 @@ class KeyboardTestDialog(ScreenFitDialog):
         btn_row.addWidget(self._skip_btn)
 
         self._complete_btn = QPushButton("Complete Keyboard Test")
-        self._complete_btn.setObjectName("primary")
-        self._complete_btn.setCursor(Qt.PointingHandCursor)
+        _style_scan_action(self._complete_btn)
         self._complete_btn.setFocusPolicy(Qt.NoFocus)
         self._complete_btn.clicked.connect(self._complete_test)
         btn_row.addWidget(self._complete_btn)
 
         outer.addLayout(btn_row)
         self._refresh_summary()
+        from scan_policy import KEYBOARD_IDLE_MS
+        self._idle = QTimer(self)
+        self._idle.setSingleShot(True)
+        self._idle.setTimerType(Qt.TimerType.PreciseTimer)
+        self._idle.setInterval(KEYBOARD_IDLE_MS)
+        self._idle.timeout.connect(lambda: self._skip_test(timed_out=True))
+        self.finished.connect(lambda *_: self._idle.stop())
+        self._idle.start()
+
+    cancel_stress_requested = Signal()
+
+    def set_scan_status(self, message, stress=False):
+        self._scan_status.setText(message)
+        self._scan_status.show()
+        self._cancel_stress.setVisible(stress)
+
+    def _request_stress_stop(self):
+        self._cancel_stress.setEnabled(False)
+        self._cancel_stress.setText("Stopping…")
+        self.cancel_stress_requested.emit()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -1231,6 +1399,7 @@ class KeyboardTestDialog(ScreenFitDialog):
             event.accept()
             return
 
+        self._idle.start()
         token = self._event_to_token(event)
         if not token:
             super().keyPressEvent(event)
@@ -1260,10 +1429,11 @@ class KeyboardTestDialog(ScreenFitDialog):
     def reject(self):
         self._skip_test()
 
-    def _skip_test(self):
+    def _skip_test(self, checked=False, *, timed_out=False):
+        from scan_policy import NO_INPUT
         self.result_data = {
             'status': 'skipped',
-            'summary': 'Test skipped',
+            'summary': NO_INPUT if timed_out else 'Test skipped',
             'required_keys_total': len(self.REQUIRED_KEYS),
             'registered_required_count': sum(
                 1 for token, count in self._required_counts.items()
@@ -1584,6 +1754,11 @@ class WelcomeDialog(QDialog):
         self._auth_mode_combo.currentIndexChanged.connect(self._sync_auth_mode_ui)
         layout.addWidget(self._auth_mode_combo)
 
+        from settings import uses_staff_hub
+        self._hub_ready = uses_staff_hub()
+        self._hub_setup = QPushButton("Staff Hub registered" if self._hub_ready else "Register USB with Staff Hub")
+        self._hub_setup.clicked.connect(self._register_welcome)
+        layout.addWidget(self._hub_setup)
         # API key
         key_label = QLabel("RepairDesk API Key")
         key_label.setStyleSheet(
@@ -1777,17 +1952,33 @@ class WelcomeDialog(QDialog):
             has_auth = self._oauth_connected
         else:
             has_auth = len(self._key_input.text().strip()) > 5
-        self._save_btn.setEnabled(has_store and has_auth)
+        self._save_btn.setEnabled(has_store and (has_auth or self._hub_ready))
+        self._auth_mode_combo.setVisible(not self._hub_ready)
+
+    def _register_welcome(self):
+        from hub_registration import register, RegistrationError
+        code = _registration_code(self)
+        if code is not None:
+            try:
+                register(code)
+            except RegistrationError as error:
+                _registration_message(self, str(error))
+                return
+            self._hub_ready = True
+            self._hub_setup.setText("Staff Hub registered")
+            self._sync_auth_mode_ui()
 
     def _sync_auth_mode_ui(self):
         use_oauth = self._auth_mode_combo.currentData() == 'oauth'
-        self._api_key_label.setVisible(not use_oauth)
-        self._key_input.setVisible(not use_oauth)
-        self._show_key_cb.setVisible(not use_oauth)
-        self._oauth_body.setVisible(use_oauth)
+        for widget in (self._api_key_label, self._key_input, self._show_key_cb):
+            widget.setVisible(not use_oauth and not self._hub_ready)
+        self._oauth_body.setVisible(use_oauth and not self._hub_ready)
         self._check_fields()
 
     def _on_connect_oauth(self):
+        from settings import uses_staff_hub
+        if uses_staff_hub():
+            return
         oauth_settings = dict(self._settings)
         oauth_settings['auth_mode'] = 'oauth'
         oauth_settings['oauth_client_id'] = self._oauth_client_id_input.text().strip()
@@ -1822,6 +2013,8 @@ class WelcomeDialog(QDialog):
         wifi_password = self._wifi_pass_input.text().strip()
         settings = load_settings()
         settings['store_name'] = self._store_input.text().strip()
+        if self._hub_ready:
+            settings['hub_required'] = True
         settings['auth_mode'] = self._auth_mode_combo.currentData()
         settings['api_key'] = self._key_input.text().strip()
         settings['oauth_client_id'] = self._oauth_client_id_input.text().strip()
@@ -2080,7 +2273,7 @@ class ReportPreviewDialog(ScreenFitDialog):
     def __init__(self, specs, formatter, issues=None, parent=None,
                  prefill_ticket='', prefill_tech_name='', prefill_notes='',
                  ticket_already_confirmed=False,
-                 initial_upload_scope=DEFAULT_UPLOAD_SCOPE):
+                 initial_upload_scope=DEFAULT_UPLOAD_SCOPE, prefill_tech_id=''):
         super().__init__(parent)
         self.setWindowTitle("Scan Summary / Upload")
         self.setWindowFlag(Qt.WindowMaximizeButtonHint, True)
@@ -2165,13 +2358,21 @@ class ReportPreviewDialog(ScreenFitDialog):
         name_lbl.setFixedWidth(80)
         fields_row.addWidget(name_lbl)
 
-        self._name_input = QLineEdit()
-        self._name_input.setPlaceholderText("Your first name")
-        self._name_input.setFixedHeight(34)
-        self._name_input.setFixedWidth(160)
-        s = load_settings()
-        self._name_input.setText(prefill_tech_name or s.get('last_tech_name', ''))
-        self._name_input.textChanged.connect(self._on_fields_changed)
+        from settings import uses_staff_hub
+        if uses_staff_hub():
+            self._specs['_job_tech_name'] = ''
+            self._name_input = HubTechnicians(self, prefill_tech_id or getattr(parent, '_job_tech_id', ''))
+            self._name_input.setFixedHeight(34)
+            self._name_input.setMinimumWidth(175)
+            self._name_input.currentTextChanged.connect(self._on_fields_changed)
+        else:
+            self._name_input = QLineEdit()
+            self._name_input.setPlaceholderText("Your first name")
+            self._name_input.setFixedHeight(34)
+            self._name_input.setFixedWidth(160)
+            s = load_settings()
+            self._name_input.setText(prefill_tech_name)
+            self._name_input.textChanged.connect(self._on_fields_changed)
         fields_row.addWidget(self._name_input)
 
         fields_row.addSpacing(8)
@@ -2356,9 +2557,11 @@ class ReportPreviewDialog(ScreenFitDialog):
         layout.addWidget(self._editor, 1)
         layout.setContentsMargins(16, 0, 16, 0)
         self._editor.textChanged.connect(self._update_char_count)
+        if isinstance(self._name_input, HubTechnicians):
+            self._editor.document().modificationChanged.connect(self._name_input.editing_report)
         self._set_upload_scope(self.upload_scope, rebuild=False)
         self._rebuild_preview()
-        self._details_collapsed = bool(prefill_ticket or prefill_tech_name)
+        self._details_collapsed = not isinstance(self._name_input, HubTechnicians) and bool(prefill_ticket or prefill_tech_name)
         self._sync_details_editor()
 
         self._content_scroll = QScrollArea()
@@ -2493,6 +2696,9 @@ class ReportPreviewDialog(ScreenFitDialog):
         self._update_upload_button()
 
     def _on_fields_changed(self, text):
+        if isinstance(self._name_input, HubTechnicians) and self._editor.document().isModified():
+            self._update_job_summary()
+            return
         self._specs['_job_tech_name'] = self._name_input.text().strip()
         self._update_job_summary()
         self._rebuild_preview()
@@ -2510,15 +2716,14 @@ class ReportPreviewDialog(ScreenFitDialog):
         self._update_job_summary()
 
     def _update_job_summary(self):
+        from html import escape
         tech = self._name_input.text().strip() or "Not set"
         ticket = self._ticket_input.text().strip() or "Not set"
-        report_type = self._specs.get('_job_report_type') or "Not set"
         scope = "System Overview only" if self.upload_scope == UPLOAD_SCOPE_OVERVIEW else "Full results"
 
         summary_lines = [
-            f"<strong>Tech:</strong> {tech}",
-            f"<strong>Ticket:</strong> {ticket}",
-            f"<strong>Report Type:</strong> {report_type}",
+            f"<strong>Tech:</strong> {escape(tech)}",
+            f"<strong>Ticket:</strong> {escape(ticket)}",
             f"<strong>Upload Content:</strong> {scope}",
         ]
         self._job_summary.setText("<br>".join(summary_lines))
@@ -2536,6 +2741,9 @@ class ReportPreviewDialog(ScreenFitDialog):
             self._upload_btn.setEnabled(True)
             self._upload_btn.setStyleSheet(
                 f"background-color: #0C8C62; color: #FFFFFF; {btn_style}")
+        elif not self._name_input.text().strip():
+            self._upload_btn.setText("Choose technician to upload")
+            self._upload_btn.setEnabled(False)
         elif not has_ticket:
             self._upload_btn.setText("Enter ticket number to upload")
             self._upload_btn.setEnabled(False)
@@ -2558,6 +2766,9 @@ class ReportPreviewDialog(ScreenFitDialog):
         QTimer.singleShot(2000, lambda: self._copy_btn.setText("Copy HTML"))
 
     def _on_upload_clicked(self):
+        if is_configured() and not self._name_input.text().strip():
+            self._name_input.setFocus()
+            return
         if not is_configured():
             dlg = WelcomeDialog()
             dlg.exec()
@@ -2573,7 +2784,14 @@ class ReportPreviewDialog(ScreenFitDialog):
 
         # Save tech name for next time
         self.tech_name = self._name_input.text().strip()
-        if self.tech_name:
+        if isinstance(self._name_input, HubTechnicians):
+            self.tech_id = self._name_input.technician_id()
+            # Keep the same-job ID in memory across both beta.57 and beta.58.
+            owner = self.parent()
+            if owner is not None and hasattr(owner, '_job_tech_name'):
+                owner._job_tech_id = self.tech_id
+                owner._job_tech_name = self.tech_name
+        elif self.tech_name:
             s = load_settings()
             s['last_tech_name'] = self.tech_name
             save_settings(s)
@@ -2581,7 +2799,7 @@ class ReportPreviewDialog(ScreenFitDialog):
         # Collect tech notes
         self.tech_notes = self._notes_input.toPlainText().strip()
 
-        # Report body already contains the formatted header (report type, diagnosed by, etc.)
+        # Report body already contains the formatted header
         # Do not prepend anything extra — the formatter owns the header
         self.edited_html = self._extract_html()
         self.accept()
@@ -2982,10 +3200,24 @@ class SettingsDialog(QDialog):
         test_row.addStretch()
         api_body_layout.addLayout(test_row)
 
+        hub_row = QHBoxLayout()
+        for text, action in (("Register with Staff Hub", True), ("Check registration", False)):
+            button = QPushButton(text)
+            button.setObjectName("secondary")
+            button.clicked.connect(lambda checked=False, enroll=action: self._hub_registration(enroll))
+            hub_row.addWidget(button)
+        hub_row.addStretch()
+        api_body_layout.addLayout(hub_row)
+        self._legacy_widgets = (auth_lbl, self._auth_mode_combo, key_lbl,
+                                self._api_key_input, self._show_key_cb, self._oauth_body,
+                                url_lbl, self._url_input, test_btn)
+        self._api_title = card_title
+
         # Help text
         help_lbl = QLabel(
+            "Registered USBs use Staff Hub for ticket lookup and upload.\n"
             "Settings are saved next to the exe on your USB.\n"
-            "Use either a legacy RepairDesk API key or OAuth 2.0 desktop sign-in.")
+            "Direct RepairDesk settings apply only to unregistered copies.")
         help_lbl.setObjectName("hint")
         help_lbl.setWordWrap(True)
         api_body_layout.addWidget(help_lbl)
@@ -3313,6 +3545,12 @@ class SettingsDialog(QDialog):
             else QLineEdit.EchoMode.Password)
 
     def _sync_auth_fields(self):
+        from settings import uses_staff_hub
+        if uses_staff_hub():
+            self._api_title.setText("Staff Hub")
+            for widget in self._legacy_widgets:
+                widget.hide()
+            return
         use_oauth = self._auth_mode_combo.currentData() == 'oauth'
         key_label_item = self._api_key_row.itemAt(0)
         if key_label_item and key_label_item.widget():
@@ -3476,7 +3714,36 @@ class SettingsDialog(QDialog):
         remove_btn.clicked.connect(_remove_row)
         return field
 
+    def _hub_registration(self, enroll):
+        from hub_registration import RegistrationError, check_registration, device_file, register
+        if enroll:
+            if device_file().exists() and not _registration_message(
+                    self, "Replace this registration? Revoke the old one separately in Staff Hub.",
+                    confirm=True):
+                return
+            code = _registration_code(self)
+            if code is None:
+                return
+        try:
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                label = register(code) if enroll else check_registration()
+                if enroll:
+                    settings = load_settings()
+                    settings['hub_required'] = self._settings['hub_required'] = True
+                    save_settings(settings)
+                    self._sync_auth_fields()
+            finally:
+                QApplication.restoreOverrideCursor()
+            _registration_message(self, "Registration active. " + label)
+        except RegistrationError as error:
+            _registration_message(self, str(error))
+
     def _test_connection(self):
+        from settings import uses_staff_hub
+        if uses_staff_hub():
+            self._hub_registration(False)
+            return
         self._test_status.setText("Testing...")
         self._test_status.setStyleSheet(
             f"color: {COLORS['warning']}; border: none;")
@@ -3504,6 +3771,9 @@ class SettingsDialog(QDialog):
             f"color: {color}; border: none;")
 
     def _connect_oauth(self):
+        from settings import uses_staff_hub
+        if uses_staff_hub():
+            return
         oauth_settings = dict(self._settings)
         oauth_settings['auth_mode'] = 'oauth'
         oauth_settings['oauth_client_id'] = self._oauth_client_id_input.text().strip()
@@ -3572,7 +3842,7 @@ class SettingsDialog(QDialog):
         download_enabled = (
             supported and available and has_download_url and not downloaded and not busy
         )
-        check_enabled = not busy and not available and not downloaded
+        check_enabled = updates_enabled() and not busy and not downloaded
 
         self._check_updates_btn.setEnabled(check_enabled)
         self._download_update_btn.setEnabled(download_enabled)
@@ -3583,6 +3853,13 @@ class SettingsDialog(QDialog):
         self._set_update_button_style(self._install_update_btn, install_enabled, primary=True)
 
     def _load_pending_update_state(self):
+        if not updates_enabled():
+            self._set_update_status("Updates disabled for the standalone USB test.", COLORS['text_secondary'])
+            for button in (self._check_updates_btn, self._download_update_btn, self._install_update_btn):
+                button.setEnabled(False)
+            return
+        if portable_updates_enabled():
+            self._set_update_status("USB updates enabled. Check GitHub for a newer portable version.", COLORS['text_secondary'])
         pending = get_pending_update()
         if pending:
             self._update_info.update({
@@ -3604,12 +3881,19 @@ class SettingsDialog(QDialog):
             self._update_progress.setValue(100)
         self._refresh_update_buttons()
 
+    def done(self, result):
+        if self._check_worker is not None or self._download_worker is not None:
+            self._set_update_status("Please wait for the update check or download to finish.", COLORS['warning'])
+            return
+        super().done(result)
+
     def _on_check_updates(self):
         self._update_progress.hide()
         self._update_progress.setValue(0)
         self._set_update_status("Checking for updates...", COLORS['warning'])
         self._update_latest_version.setText("Checking...")
         self._check_updates_btn.setEnabled(False)
+        self._download_update_btn.setEnabled(False)
 
         self._check_worker = UpdateCheckWorker(
             include_prereleases=self._include_beta_updates_cb.isChecked(),
@@ -3625,7 +3909,10 @@ class SettingsDialog(QDialog):
         latest_version = info.get('latest_version') or "Not available"
         self._update_latest_version.setText(str(latest_version))
 
-        if info.get('downloaded'):
+        if info.get('check_failed'):
+            self._update_progress.hide()
+            self._set_update_status(info['message'], COLORS['error'])
+        elif info.get('downloaded'):
             self._update_progress.show()
             self._update_progress.setValue(100)
             self._set_update_status(info.get('message', ''), COLORS['success'])
@@ -3657,6 +3944,7 @@ class SettingsDialog(QDialog):
         self._refresh_update_buttons()
 
         self._download_worker = UpdateDownloadWorker(dict(self._update_info), self)
+        self._refresh_update_buttons()
         self._download_worker.progress.connect(self._on_update_download_progress)
         self._download_worker.finished.connect(self._on_update_download_finished)
         self._download_worker.error.connect(self._on_update_download_error)
@@ -3692,6 +3980,9 @@ class SettingsDialog(QDialog):
         self._refresh_update_buttons()
 
     def _on_install_update(self):
+        if getattr(self.parent(), '_scan_in_progress', False) or getattr(self.parent(), '_upload_active', False):
+            self._set_update_status("Finish the current scan or upload before installing.", COLORS['warning'])
+            return
         package_path = self._update_info.get('package_path') or self._update_info.get('installer_path')
         package_kind = str(self._update_info.get('package_kind') or 'installer')
         if not package_path:
@@ -3723,7 +4014,7 @@ class SettingsDialog(QDialog):
             return
 
         try:
-            launch_pending_update(package_path)
+            launch_pending_update(package_path, expected_sha256=self._update_info.get('sha256'))
         except Exception as e:
             self._set_update_status(f"Could not launch update: {e}", COLORS['error'])
             return

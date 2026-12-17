@@ -5,7 +5,9 @@ ActivityLogPanel: colored log output with context menu.
 """
 
 import re
-from hardware_classification import classify_drive_identity, assess_drive_performance
+from hardware_classification import classify_drive_identity, drive_benchmark_summary
+from diagnostics.advanced_health import ethernet_rows, wifi_link_snapshot
+from diagnostics.internet_speed import speed_rows, speed_route
 from diagnostics.thermal_summary import cpu_temperature_rows
 import logging
 from PySide6.QtCore import Qt, Signal
@@ -235,7 +237,7 @@ class SystemInfoPanel(QWidget):
                 f"background-color: #0C8C62; color: #A8D8C0;"
                 f"{btn_base}")
 
-    def show_scan_skipped(self):
+    def show_scan_skipped(self, message="Test skipped"):
         """Render all sections in a clear idle state after the tech skips scanning."""
         self._specs = {}
         self._spinner.stop()
@@ -253,7 +255,7 @@ class SystemInfoPanel(QWidget):
         for section in static_sections:
             section.clear_dynamic()
             for row_name in section._static_rows:
-                section.set_row_value(row_name, "Test skipped", COLORS['warning'])
+                section.set_row_value(row_name, message, COLORS['warning'])
 
         dynamic_sections = (
             self._sec_storage,
@@ -262,7 +264,7 @@ class SystemInfoPanel(QWidget):
         )
         for section in dynamic_sections:
             section.clear_dynamic()
-            section.add_info_row('Status', 'Test skipped', bold=True,
+            section.add_info_row('Status', message, bold=True,
                                  color=COLORS['warning'])
 
     # Map spec keys → section updater methods
@@ -276,8 +278,8 @@ class SystemInfoPanel(QWidget):
         '_update_mobo': {
             'Motherboard', 'Chipset', 'ChipsetSpecs', 'MotherboardSpecs',
             'BIOS', 'BIOSDetails'},
-        '_update_storage': {'Storage', 'StorageHealth', 'DriveExtendedTests'},
-        '_update_network': {'Network'},
+        '_update_storage': {'Storage', 'StorageHealth', 'DriveExtendedTests', 'AdvancedHealth'},
+        '_update_network': {'Network', 'AdvancedHealth'},
         '_update_monitors': {'Display', 'PanelDetails', 'AdvancedHealth'},
         '_update_battery': {'Battery', 'BatteryDetails'},
         '_update_advanced': {
@@ -291,6 +293,37 @@ class SystemInfoPanel(QWidget):
         '_update_network', '_update_monitors', '_update_battery',
         '_update_advanced',
     )
+
+    def show_inventory(self, values, done=False):
+        """Paint setup readings only. No report, upload or test is enabled here."""
+        from inventory_prefetch import display_inventory
+        specs = display_inventory(values)
+        pending = 'Retry at scan' if done else 'Detecting…'
+        overview = self._sec_overview
+        for key, row in (('SystemType', 'system_type'), ('LaptopModel', 'model'),
+                         ('SerialNumber', 'serial'), ('OS', 'windows')):
+            overview.set_row_value(row, specs.get(key, pending))
+        overview.set_row_value('health', 'On scan')
+        self._sec_battery.set_row_value('battery_status', 'On scan')
+        for row in self._sec_adv._static_rows:
+            self._sec_adv.set_row_value(row, 'On scan')
+        for key, section, row, update in (
+                ('CPU', self._sec_cpu, 'cpu', self._update_cpu),
+                ('RAM', self._sec_ram, 'ram', self._update_ram),
+                ('GPU', self._sec_gpu, 'gpu', self._update_gpu)):
+            if key in specs:
+                update(specs)
+            else:
+                section.set_row_value(row, pending)
+        self._update_mobo({'Motherboard': pending, 'BIOS': pending, **specs})
+        if 'Storage' in specs:
+            self._sec_storage.clear_dynamic()
+            for line in specs['Storage'].splitlines():
+                label, separator, value = line.partition(':')
+                self._sec_storage.add_info_row(label if separator else 'Storage',
+                                               value.strip() if separator else line)
+        elif done:
+            self._sec_storage.add_info_row('Storage', pending)
 
     def update_from_specs(self, specs):
         """Populate sections from the collected specs dict.
@@ -800,16 +833,8 @@ class SystemInfoPanel(QWidget):
                 adv = specs.get('AdvancedHealth', {})
                 ds = adv.get('disk_speed', {})
                 if ds.get('status') == 'ok':
-                    rd = ds.get('display_read_mb_s', ds.get('read_mb_s', 0))
-                    wr = ds.get('display_write_mb_s', ds.get('write_mb_s', 0))
-                    performance = assess_drive_performance(read_mb_s=rd, write_mb_s=wr)
-                    cat = performance.band + ' performance'
-                    col = COLORS.get(performance.severity, COLORS['text_secondary'])
-                    suffix = " (cached read corrected)" if ds.get('cached_read_likely') else ""
-                    sec.add_info_row(
-                        'Disk Speed',
-                        f"{rd:.0f}MB/s read, {wr:.0f}MB/s write ({cat}){suffix}",
-                        color=col)
+                    summary, severity = drive_benchmark_summary(ds)
+                    sec.add_info_row('Disk Speed', summary, color=COLORS.get(severity, COLORS['text_secondary']))
 
     @staticmethod
     def _format_drive_extended_test_summary(result):
@@ -1008,13 +1033,19 @@ class SystemInfoPanel(QWidget):
 
                 if mac_address:
                     sec.add_info_row('MAC Address', mac_address)
-                if speed_info:
+                if speed_info and not any(
+                        port['name'] == adapter_name for port in
+                        specs.get('AdvancedHealth', {}).get('ethernet', {}).get('ports', [])):
                     sec.add_info_row('Link Speed', speed_info)
                 if driver_info:
                     sec.add_info_row('Driver', driver_info.strip())
 
         # WiFi diagnostics (from AdvancedHealth)
         advanced = specs.get('AdvancedHealth', {})
+        for label, value in ethernet_rows(advanced.get('ethernet')):
+            if label in ('Ethernet', 'Ethernet adapter'):
+                sec.add_group_gap()
+            sec.add_info_row(label, value, bold=True)
         wifi = advanced.get('wifi', {})
         wifi_status = wifi.get('status')
         if wifi_status == 'ok':
@@ -1022,8 +1053,7 @@ class SystemInfoPanel(QWidget):
             adapter = wifi.get('adapter_name', '')
             gen = wifi.get('wifi_gen', wifi.get('radio_type', ''))
             signal = wifi.get('signal_pct')
-            rx = wifi.get('rx_rate_mbps')
-            tx = wifi.get('tx_rate_mbps')
+            snapshot = wifi_link_snapshot(wifi)
             ssid = wifi.get('ssid', '')
             if adapter:
                 sec.add_info_row('WiFi Adapter', adapter, bold=True)
@@ -1039,8 +1069,9 @@ class SystemInfoPanel(QWidget):
                 else:
                     sig_col, sig_label = COLORS['success'], f'{signal}%'
                 sec.add_info_row('WiFi Signal', sig_label, color=sig_col)
-            if rx and tx:
-                sec.add_info_row('Link Speed', f'{rx:.0f} / {tx:.0f} Mbps (RX/TX)')
+            if snapshot:
+                sec.add_info_row('WiFi link snapshot', snapshot)
+                sec.add_detail_row('Windows adapter rates only.')
         elif wifi_status == 'disconnected':
             sec.add_group_gap()
             sec.add_info_row('WiFi', '⚠ Adapter present but not connected',
@@ -1053,6 +1084,15 @@ class SystemInfoPanel(QWidget):
             sec.add_group_gap()
             sec.add_info_row('WiFi', 'No wireless adapter detected',
                              color=COLORS['warning'])
+
+        rows = speed_rows(advanced.get('internet_speed'))
+        if rows:
+            sec.add_group_gap()
+            if len(rows) == 2:
+                sec.add_info_row('Internet speed test', speed_route(advanced), bold=True)
+                sec.add_detail_row('Cloudflare')
+            for label, value in rows:
+                sec.add_info_row(label, value, bold=True)
 
     def _update_monitors(self, specs):
         sec = self._sec_monitors
@@ -1579,21 +1619,21 @@ class SystemInfoPanel(QWidget):
             if last.get('installed_on'):
                 dlg.add_row("Installed On", last['installed_on'])
 
-        failed = data.get('failed_updates_last_30_days', 0)
+        failed = data.get('failed_updates_last_30_days')
         s = '' if failed == 1 else 's'
-        color = COLORS['warning'] if failed > 0 else COLORS['success']
+        color = COLORS['warning'] if failed else COLORS['success'] if failed == 0 else None
         dlg.add_row("Failed Updates (30d)",
-                     f"{failed} update{s}" if failed > 0 else "None",
+                     f"{failed} update{s}" if failed else "None" if failed == 0 else "Unavailable",
                      color=color)
-        if failed > 0:
+        if failed:
             dlg.add_text(
                 "Failed updates may need manual intervention. Try running "
                 "Windows Update manually or check for stuck updates.",
                 color=COLORS['warning'])
 
-        pending = data.get('pending_reboot', False)
+        pending = data.get('pending_reboot')
         dlg.add_row("Pending Reboot",
-                     "Yes — restart recommended" if pending else "No",
+                     "Yes — restart recommended" if pending else "No" if pending is False else "Unavailable",
                      color=COLORS['warning'] if pending else None)
 
         driver_count = int(data.get('driver_updates_count', 0) or 0)
