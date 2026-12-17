@@ -274,7 +274,7 @@ class SystemInfoPanel(QWidget):
             'WindowsDetails', 'SystemHealth', 'HPSpecific', 'ScreenSize'},
         '_update_cpu': {'CPU', 'CPUDetails', 'AdvancedHealth', 'cpu_load_temp'},
         '_update_ram': {'RAM', 'RAMDetails', 'RAMCompatibilityWarnings'},
-        '_update_gpu': {'GPU', 'GPUDetails', 'GPUMetrics'},
+        '_update_gpu': {'GPU', 'GPUDetails', 'GPUMetrics', 'GPUCoreTest', 'VRAMTest'},
         '_update_mobo': {
             'Motherboard', 'Chipset', 'ChipsetSpecs', 'MotherboardSpecs',
             'BIOS', 'BIOSDetails'},
@@ -332,10 +332,10 @@ class SystemInfoPanel(QWidget):
         last call, avoiding flicker from redundant clear/rebuild cycles.
         """
         old = self._specs or {}
-        new_keys = set(specs.keys())
+        new_keys = set(specs) | ({'GPUCoreTest', 'VRAMTest'} & old.keys())
         changed_keys = {k for k in new_keys if specs.get(k) != old.get(k)}
 
-        self._specs = specs
+        self._specs = specs.copy()
 
         # On first call or if nothing to compare, update everything
         if not old or not changed_keys:
@@ -691,6 +691,35 @@ class SystemInfoPanel(QWidget):
             if gpu_metrics.get('utilization') is not None:
                 sec.set_row_value('gpu_util',
                                   f"{gpu_metrics['utilization']}%")
+
+        self._gpu_results(specs.get('GPUCoreTest'), specs.get('VRAMTest'))
+
+    def _gpu_results(self, core, memory):
+        sec = self._sec_gpu
+        for label, result in (('GPU stress test', core), ('VRAM test', memory)):
+            if not result:
+                continue
+            sec.add_group_gap()
+            status = result['status']
+            color = {'Passed': 'success', 'Failed': 'error', 'Running': 'info'}.get(status, 'warning')
+            sec.add_info_row(label, status, bold=True, color=COLORS[color])
+            if status != 'Passed' and result.get('reason'):
+                sec.add_detail_row(result['reason'])
+            if result.get('elapsed') is not None:
+                minutes, seconds = divmod(result['elapsed'], 60)
+                sec.add_info_row('Duration', f"{minutes}m {seconds:02d}s" if minutes else f"{seconds}s")
+            if result.get('peak_c') is not None:
+                sec.add_info_row('Peak GPU core temp', f"{result['peak_c']:g}°C")
+            if result.get('peak_load') is not None:
+                sec.add_info_row('Peak GPU load', f"{result['peak_load']:g}%")
+            if label == 'VRAM test':
+                if result.get('limit_mib'):
+                    sec.add_info_row('Memory limit', f"{result['limit_mib'] / 1024:.2f} GiB (retry)")
+                elif result.get('iterations'):
+                    sec.add_info_row('Memory limit', 'Automatic')
+                if status in ('Passed', 'Failed'):
+                    sec.add_info_row('Memory errors', '0 detected' if status == 'Passed' else 'Detected',
+                                     color=COLORS[color])
 
     def _update_mobo(self, specs):
         sec = self._sec_mobo

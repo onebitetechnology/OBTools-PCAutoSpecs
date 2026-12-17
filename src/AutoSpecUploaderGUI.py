@@ -851,6 +851,10 @@ class MainWindow(QMainWindow):
     def _start_spec_collection(self):
         logging.info("Starting system specifications collection")
         self._inventory_timer.stop()
+        if 'GPUCoreTest' in self._system_specs or 'VRAMTest' in self._system_specs:
+            self._system_specs.pop('GPUCoreTest', None)
+            self._system_specs.pop('VRAMTest', None)
+            self._info_panel.update_from_specs(self._system_specs)
         self._completed_scan_at = None
         self._scan_in_progress = True
         self._keyboard_result = None
@@ -1008,7 +1012,9 @@ class MainWindow(QMainWindow):
             if len(names) == 1:
                 worker = self._vram_worker = VramWorker(names[0], self)
                 worker.progress.connect(self._status_bar.showMessage)
+                worker.core_completed.connect(self._core_finished)
                 worker.finished.connect(self._vram_finished)
+                self._info_panel.update_from_specs(dict(self._system_specs, GPUCoreTest={'status': 'Running'}))
                 self._stop_vram.show()
                 self._info_panel.set_button_text("Testing GPU…")
                 worker.start()
@@ -1023,8 +1029,14 @@ class MainWindow(QMainWindow):
             self._vram_worker.stop.set()
             self._stop_vram.hide()
 
+    def _core_finished(self, result):
+        if not self._cancelling and self.sender() is self._vram_worker:
+            self._info_panel.update_from_specs(dict(self._system_specs, GPUCoreTest=result,
+                                                    VRAMTest={'status': 'Running'}))
+
     def _record_vram(self, result):
         self._system_specs['VRAMTest'] = result
+        self._info_panel.update_from_specs(self._system_specs)
         message = f"VRAM test — {result['status']} · {result['reason']}"
         if result.get('peak_c') is not None:
             message += f" · Peak core {result['peak_c']:g}°C"

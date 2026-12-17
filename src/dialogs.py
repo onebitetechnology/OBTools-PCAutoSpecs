@@ -713,7 +713,7 @@ class StartupDialog(QDialog):
         self.vram_requested = False
         self._vram = QCheckBox("GPU + VRAM (~6 min)")
         self._vram.setVisible(not completed)
-        self._vram.setToolTip("Runs a 20s OpenCL check and 5 min memory test on one dedicated GPU. Monitor cooling. "
+        self._vram.setToolTip("Runs a 30s OpenCL check and 5 min memory test on one dedicated GPU. Monitor cooling. "
                               "Stops at 85°C core. Downloads verified memtest_vulkan on first use.")
         options_row.addWidget(self._vram)
         options_row.addStretch()

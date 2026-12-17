@@ -2,6 +2,11 @@
 
 ---
 
+## v2.2.45-beta.62 — Beta
+
+- Keep GPU core and VRAM results visible alongside live readings, including separate peaks, duration, memory limit and memory error status.
+- Increase the OpenCL compute check to 30 seconds, adapt the batch size and reduce readback overhead.
+
 ## v2.2.45-beta.61 — Beta
 
 - Confirm the ticket first, then choose Scan Only or Scan & Upload.

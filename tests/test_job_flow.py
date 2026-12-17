@@ -1053,3 +1053,47 @@ def test_confirm_change_ticket_then_scan_only(gui, monkeypatch):
     assert d.result() and not d.auto_upload and not d.quick_upload_requested
     assert d.ticket_info['id'] == 'id102' and d.ticket_id == '102'
     assert api.get_ticket_customer.call_count == 2
+
+
+def test_gpu_results_survive_live_updates_and_clear_on_rescan(scan_window, monkeypatch):
+    import workers
+    w = scan_window
+    monkeypatch.setattr(workers.VramWorker, 'start', lambda self: None)
+    w._device_type = 'Desktop'
+    w._vram_requested = True
+    w._start_spec_collection()
+    w._on_specs_collected({'GPU': 'NVIDIA GeForce RTX 3090 (24.0 GB VRAM)'})
+    worker = w._vram_worker
+
+    def rows():
+        return [(row.label.text(), row.value.text()) for row in w._info_panel._sec_gpu._dynamic_widgets
+                if hasattr(row, 'value')]
+
+    assert ('GPU stress test:', 'Running') in rows()
+    worker.core = dict(status='Passed', elapsed=21, peak_c=52, peak_load=49, reason='verified')
+    worker.core_completed.emit(worker.core)
+    assert ('GPU stress test:', 'Passed') in rows() and ('VRAM test:', 'Running') in rows()
+    assert not any(label == 'Memory errors:' for label, _ in rows())
+    worker.outcome = dict(status='Passed', elapsed=321, peak_c=61, peak_load=98,
+                          limit_mib=17253, reason='verified')
+    worker.finished.emit()
+    w._info_panel.update_gpu_metrics({'temperature': 44, 'utilization': 1})
+    assert ('VRAM test:', 'Passed') in rows()
+    assert ('Duration:', '5m 21s') in rows()
+    assert ('Memory limit:', '16.85 GiB (retry)') in rows()
+    assert ('Memory errors:', '0 detected') in rows()
+    assert [v for k, v in rows() if k == 'Peak GPU load:'] == ['49%', '98%']
+    assert [v for k, v in rows() if k == 'Peak GPU core temp:'] == ['52°C', '61°C']
+    w._start_spec_collection()
+    assert not any(label in ('GPU stress test:', 'VRAM test:') for label, _ in rows())
+    w._on_specs_error('end test')
+
+
+@pytest.mark.parametrize('status', ['Failed', 'Stopped', 'Incomplete', 'Unavailable'])
+def test_gpu_panel_never_reports_clean_memory_without_a_pass(gui, status):
+    from panels import SystemInfoPanel
+    panel = SystemInfoPanel()
+    panel._update_gpu(dict(GPU='RTX 3090', VRAMTest=dict(status=status, reason='test')))
+    values = [row.value.text() for row in panel._sec_gpu._dynamic_widgets if hasattr(row, 'value')]
+    assert status in values and '0 detected' not in values
+    assert ('Detected' in values) == (status == 'Failed')

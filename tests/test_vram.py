@@ -120,6 +120,7 @@ def test_worker_retries_only_initialization_abort(monkeypatch, tmp_path, code, f
     if retry:
         assert popen.call_args.args[0][-1] == str(12288 * 1024**2)
         assert '12288 MiB' in worker.outcome['reason']
+        assert worker.outcome['limit_mib'] == 12288
 
 
 def test_preflight_stops_before_download(monkeypatch, tmp_path):
@@ -197,3 +198,9 @@ def test_opencl_readback_mismatch(monkeypatch):
     monkeypatch.setattr(w, '_system_driver', lambda name: cl)
     assert w._opencl_load(GPU)[0] == 'Failed'
     cl.clReleaseContext.assert_called_once()
+
+
+@pytest.mark.parametrize('previous,seconds,expected', [
+    (1, .0001, 2), (8, .024, 4), (64, .0001, 64), (4, .8, 1), (8, .012, 8)])
+def test_core_batches_adapt_and_stay_bounded(previous, seconds, expected):
+    assert w._core_batch_size(previous, seconds) == expected

@@ -484,6 +484,7 @@ def _vram_retry_limit(model):
 
 
 class VramWorker(QThread):
+    core_completed = Signal(dict)
     progress = Signal(str)
 
     def __init__(self, model, parent=None):
@@ -520,6 +521,7 @@ class VramWorker(QThread):
                 raise InterruptedError()
             self.core = _driver_check('OpenCL', self.model, self.stop, self.progress.emit)
             record(self.core)
+            self.core_completed.emit(self.core.copy())
             if self.stop.is_set() or self.core['status'] in ('Stopped', 'Failed'):
                 self.outcome = run.result('Stopped', 'GPU core check stopped or failed')
                 return
@@ -563,6 +565,7 @@ class VramWorker(QThread):
                 finally:
                     job.Close()
                 if attempt:
+                    self.outcome['limit_mib'] = limit
                     self.outcome['reason'] += f' (retry limited to {limit} MiB)'
                     break
                 if self.stop.is_set() or run.matched or self.outcome.get('exit_code') != 68:
@@ -665,6 +668,13 @@ def _core_reference(index, seed):
     return x
 
 
+def _core_batch_size(previous, seconds):
+    """Aim for about 12 ms between readbacks, doubling at most per step."""
+    if seconds <= 0:
+        return 1
+    return max(1, min(64, previous * 2, round(previous * .012 / seconds)))
+
+
 def _opencl_load(model):
     """Short compute check using the OS OpenCL ABI, with sampled readback."""
     import ctypes as c
@@ -711,32 +721,40 @@ def _opencl_load(model):
         program = create('ProgramWithSource', 'Program', ctx, 1, byref(source), None)
         check(cl.clBuildProgram(program, 1, byref(device), None, None, None), 'build')
         kernel = create('Kernel', 'Kernel', program, b'exercise')
-        n = Size(65536)
-        output = (U * n.value)()
-        buf = create('Buffer', 'MemObject', ctx, c.c_uint64(2), Size(c.sizeof(output)), None)
+        # More work per dispatch, with bounded queues for slower GPUs.
+        n = Size(262144)
+        sample = U()
+        word = c.sizeof(sample)
+        buf = create('Buffer', 'MemObject', ctx, c.c_uint64(2), Size(n.value * word), None)
         check(cl.clSetKernelArg(kernel, 0, Size(c.sizeof(P)), byref(buf)), 'output')
         start = time.monotonic()
         batch = 0
-        while time.monotonic() - start < 20:
+        dispatches = 0
+        count = 1
+        while time.monotonic() - start < 30:
             if batch % 16 == 0:
                 from multiprocessing import parent_process
                 parent = parent_process()
                 if parent and not parent.is_alive():
                     return "Stopped", "Parent exited"
-            seed = U(batch + 1)
-            check(cl.clSetKernelArg(kernel, 1, Size(4), byref(seed)), 'seed')
-            for _ in range(min(8, 1 + int(time.monotonic() - start))):
+            before = time.monotonic()
+            for _ in range(count):
+                dispatches += 1
+                seed = U(dispatches)
+                check(cl.clSetKernelArg(kernel, 1, Size(word), byref(seed)), 'seed')
                 check(cl.clEnqueueNDRangeKernel(queue, kernel, 1, None, byref(n), None,
                                                 0, None, None), 'dispatch')
-            check(cl.clEnqueueReadBuffer(queue, buf, 1, Size(0), Size(c.sizeof(output)),
-                                         output, 0, None, None), 'readback')
+            # The blocking read fences the in-order queue. Copy only the sampled word.
             index = (batch * 7919) % n.value
-            if output[index] != _core_reference(index, seed.value):
+            check(cl.clEnqueueReadBuffer(queue, buf, 1, Size(index * word), Size(word),
+                                         byref(sample), 0, None, None), 'readback')
+            count = _core_batch_size(count, time.monotonic() - before)
+            if sample.value != _core_reference(index, seed.value):
                 return "Failed", "GPU compute result mismatch"
             batch += 1
         if batch < 2:
             return "Incomplete", "Too few compute samples"
-        return "Passed", f"20s OpenCL compute check, {batch} samples verified"
+        return "Passed", f"30s OpenCL compute check, {dispatches} dispatches, {batch} samples verified"
 
 
 def _driver_child(pipe, mode, model):
@@ -766,7 +784,7 @@ def _driver_check(mode, model, stop, notify):
         next_sample = 0
         while not stop.is_set():
             now = time.monotonic()
-            if now - run.started > (15 if mode == 'Vulkan' else 45):
+            if now - run.started > (15 if mode == 'Vulkan' else 55):
                 return run.result('Stopped', f'{mode} driver timed out')
             if now >= next_sample:
                 notify(f'{mode} GPU check · {int(now - run.started)}s')
