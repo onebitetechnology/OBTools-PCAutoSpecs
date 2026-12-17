@@ -193,7 +193,7 @@ def test_opencl_readback_mismatch(monkeypatch):
     cl.clGetDeviceInfo.side_effect = query
     for method in ('Context', 'CommandQueue', 'ProgramWithSource', 'Kernel', 'Buffer'):
         getattr(cl, 'clCreate' + method).return_value = 456
-    for method in ('BuildProgram', 'SetKernelArg', 'EnqueueNDRangeKernel', 'EnqueueReadBuffer'):
+    for method in ('BuildProgram', 'Flush', 'SetKernelArg', 'EnqueueNDRangeKernel', 'EnqueueReadBuffer'):
         getattr(cl, 'cl' + method).return_value = 0
     monkeypatch.setattr(w, '_system_driver', lambda name: cl)
     assert w._opencl_load(GPU)[0] == 'Failed'
@@ -204,3 +204,42 @@ def test_opencl_readback_mismatch(monkeypatch):
     (1, .0001, 2), (8, .024, 4), (64, .0001, 64), (4, .8, 1), (8, .012, 8)])
 def test_core_batches_adapt_and_stay_bounded(previous, seconds, expected):
     assert w._core_batch_size(previous, seconds) == expected
+
+
+def test_core_zero_tick_grows_batch():
+    size = 1
+    for _ in range(10):
+        size = w._core_batch_size(size, 0)
+    assert size == 64
+
+
+@pytest.mark.parametrize('loads,status,average', [
+    ([26] * 20, 'Low load', 26),
+    ([0] * 10 + [100], 'Low load', 9.09),
+    ([89] * 9 + [99], 'Passed', 90),
+    ([99] * 9, 'Load unverified', 99),
+    ([None, -1, 110], 'Load unverified', None),
+])
+def test_core_load_verdict_excludes_startup(loads, status, average):
+    run = w._CoreRun(GPU)
+    run.sample((55, 100))
+    run.begin()
+    for load in loads:
+        run.sample((49, load))
+    result = run.result('Passed', 'matched')
+    assert result['peak_c'] == 49
+    assert result['status'] == status and result['average_load'] == average
+    assert result['load_samples'] == sum(x is not None and 0 <= x <= 100 for x in loads)
+    assert run.result('Failed', 'mismatch')['status'] == 'Failed'
+    assert run.sample((85, 0))['status'] == 'Stopped'
+    assert run.sample(None)['status'] == 'Unavailable'
+    if average is not None:
+        html = str(ReportFormatter()._format_gpu_section(dict(GPU=GPU, GPUCoreTest=result)))
+        assert f'{average:g}% average GPU load' in html
+
+
+def test_memory_results_do_not_require_load():
+    run = w.VramRun(GPU)
+    run.sample((47, 0))
+    result = run.result('Passed', 'VRAM')
+    assert result['status'] == 'Passed' and 'average_load' not in result

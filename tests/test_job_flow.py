@@ -1097,3 +1097,15 @@ def test_gpu_panel_never_reports_clean_memory_without_a_pass(gui, status):
     values = [row.value.text() for row in panel._sec_gpu._dynamic_widgets if hasattr(row, 'value')]
     assert status in values and '0 detected' not in values
     assert ('Detected' in values) == (status == 'Failed')
+
+
+def test_low_core_load_visible_with_independent_vram_pass(gui):
+    from panels import SystemInfoPanel
+    panel = SystemInfoPanel()
+    panel._update_gpu(dict(GPU='RTX 3090', GPUCoreTest=dict(status='Low load', peak_load=98,
+                           average_load=26, reason='Below target'), VRAMTest=dict(status='Passed')))
+    rows = {row.label.text(): row.value.text() for row in panel._sec_gpu._dynamic_widgets
+            if hasattr(row, 'value')}
+    assert rows['GPU stress test:'] == 'Low load'
+    assert rows['Peak GPU load:'] == '98%' and rows['Average GPU load:'] == '26%'
+    assert rows['VRAM test:'] == 'Passed'

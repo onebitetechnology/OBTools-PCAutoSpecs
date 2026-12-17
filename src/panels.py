@@ -712,6 +712,8 @@ class SystemInfoPanel(QWidget):
                 sec.add_info_row('Peak GPU core temp', f"{result['peak_c']:g}°C")
             if result.get('peak_load') is not None:
                 sec.add_info_row('Peak GPU load', f"{result['peak_load']:g}%")
+            if label == 'GPU stress test' and result.get('average_load') is not None:
+                sec.add_info_row('Average GPU load', f"{result['average_load']:g}%", bold=True, color=COLORS[color])
             if label == 'VRAM test':
                 if result.get('limit_mib'):
                     sec.add_info_row('Memory limit', f"{result['limit_mib'] / 1024:.2f} GiB (retry)")

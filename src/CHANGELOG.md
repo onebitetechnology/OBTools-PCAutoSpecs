@@ -2,6 +2,12 @@
 
 ---
 
+## v2.2.45-beta.63 — Beta
+
+- Use high-resolution timing for adaptive OpenCL batches and overlap CPU verification with GPU work.
+- Show average GPU load during the core check alongside its peak. Flag low or unverified load separately from incorrect calculations.
+- Keep the beta.62 VRAM test and retry behavior unchanged.
+
 ## v2.2.45-beta.62 — Beta
 
 - Keep GPU core and VRAM results visible alongside live readings, including separate peaks, duration, memory limit and memory error status.

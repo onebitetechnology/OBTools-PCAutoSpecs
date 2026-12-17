@@ -670,12 +670,14 @@ def _core_reference(index, seed):
 
 def _core_batch_size(previous, seconds):
     """Aim for about 12 ms between readbacks, doubling at most per step."""
+    # A sub-tick completion is a fast batch. Never reset to one on a zero tick.
+    ceiling = min(64, previous * 2)
     if seconds <= 0:
-        return 1
-    return max(1, min(64, previous * 2, round(previous * .012 / seconds)))
+        return ceiling
+    return max(1, min(ceiling, round(previous * .012 / seconds)))
 
 
-def _opencl_load(model):
+def _opencl_load(model, on_start=None):
     """Short compute check using the OS OpenCL ABI, with sampled readback."""
     import ctypes as c
     from ctypes import c_void_p as P, c_uint as U, c_size_t as Size, byref
@@ -727,29 +729,33 @@ def _opencl_load(model):
         word = c.sizeof(sample)
         buf = create('Buffer', 'MemObject', ctx, c.c_uint64(2), Size(n.value * word), None)
         check(cl.clSetKernelArg(kernel, 0, Size(c.sizeof(P)), byref(buf)), 'output')
-        start = time.monotonic()
+        if on_start:
+            on_start()
+        start = time.perf_counter()
         batch = 0
         dispatches = 0
         count = 1
-        while time.monotonic() - start < 30:
+        while time.perf_counter() - start < 30:
             if batch % 16 == 0:
                 from multiprocessing import parent_process
                 parent = parent_process()
                 if parent and not parent.is_alive():
                     return "Stopped", "Parent exited"
-            before = time.monotonic()
+            before = time.perf_counter()
             for _ in range(count):
                 dispatches += 1
                 seed = U(dispatches)
                 check(cl.clSetKernelArg(kernel, 1, Size(word), byref(seed)), 'seed')
                 check(cl.clEnqueueNDRangeKernel(queue, kernel, 1, None, byref(n), None,
                                                 0, None, None), 'dispatch')
-            # The blocking read fences the in-order queue. Copy only the sampled word.
+            # Submit before computing the reference so CPU verification overlaps GPU work.
+            check(cl.clFlush(queue), 'flush')
             index = (batch * 7919) % n.value
+            expected = _core_reference(index, seed.value)
             check(cl.clEnqueueReadBuffer(queue, buf, 1, Size(index * word), Size(word),
                                          byref(sample), 0, None, None), 'readback')
-            count = _core_batch_size(count, time.monotonic() - before)
-            if sample.value != _core_reference(index, seed.value):
+            count = _core_batch_size(count, time.perf_counter() - before)
+            if sample.value != expected:
                 return "Failed", "GPU compute result mismatch"
             batch += 1
         if batch < 2:
@@ -763,7 +769,7 @@ def _driver_child(pipe, mode, model):
             _check_vulkan(model)
             result = ('Ready', 'Matching Vulkan 1.1+ GPU')
         else:
-            result = _opencl_load(model)
+            result = _opencl_load(model, lambda: pipe.send(('CoreStarted', '')))
         pipe.send(result)
     except Exception as exc:
         reason = str(exc) if isinstance(exc, ValueError) else f"{mode} driver unavailable ({type(exc).__name__})"
@@ -772,19 +778,57 @@ def _driver_child(pipe, mode, model):
         pipe.close()
 
 
+class _CoreRun(VramRun):
+    """Keep the load verdict separate from compute errors and thermal stops."""
+    TARGET = 90
+    MIN_SAMPLES = 10
+
+    def __init__(self, model):
+        super().__init__(model)
+        self.active = False
+        self.loads = []
+
+    def begin(self):
+        self.active = True
+        self.started = time.monotonic()
+        self.peak = self.load = None
+
+    def sample(self, reading):
+        if self.active and reading:
+            load = reading[1]
+            if load is not None and 0 <= load <= 100:
+                self.loads.append(load)
+        return super().sample(reading)
+
+    def result(self, status, reason):
+        average = sum(self.loads) / len(self.loads) if self.loads else None
+        if status == 'Passed':
+            if len(self.loads) < self.MIN_SAMPLES:
+                status = 'Load unverified'
+                reason = 'Compute samples matched. Too few GPU load readings.'
+            elif average < self.TARGET:
+                status = 'Low load'
+                reason = f'Compute samples matched. Average below {self.TARGET}% target.'
+        result = super().result(status, reason)
+        result['load_samples'] = len(self.loads)
+        result['average_load'] = round(average, 2) if average is not None else None
+        return result
+
+
 def _driver_check(mode, model, stop, notify):
     import multiprocessing
     ctx = multiprocessing.get_context('spawn')
     reader, writer = ctx.Pipe(duplex=False)
     child = ctx.Process(target=_driver_child, args=(writer, mode, model), daemon=True)
-    run = VramRun(model)
+    run = _CoreRun(model) if mode == 'OpenCL' else VramRun(model)
+    launch = run.started
     try:
         child.start()
         writer.close()
         next_sample = 0
         while not stop.is_set():
             now = time.monotonic()
-            if now - run.started > (15 if mode == 'Vulkan' else 55):
+            if now - launch > (15 if mode == 'Vulkan' else 55):
                 return run.result('Stopped', f'{mode} driver timed out')
             if now >= next_sample:
                 notify(f'{mode} GPU check · {int(now - run.started)}s')
@@ -795,6 +839,11 @@ def _driver_check(mode, model, stop, notify):
                 next_sample = time.monotonic() + 1
             if reader.poll(.15):
                 status, reason = reader.recv()
+                if mode == 'OpenCL' and status == 'CoreStarted':
+                    run.begin()
+                    # Allow the utilization sensor one interval to leave idle.
+                    next_sample = run.started + 1
+                    continue
                 return run.result(status, reason)
         return run.result('Stopped', 'Stopped by technician')
     except (EOFError, OSError, RuntimeError) as exc:

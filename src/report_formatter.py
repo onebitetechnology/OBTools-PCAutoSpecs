@@ -1003,6 +1003,8 @@ class ReportFormatter:
             if not result:
                 continue
             parts = [escape(str(result['status'])), escape(str(result['reason']))]
+            if key == 'GPUCoreTest' and result.get('average_load') is not None:
+                parts.append(f"{result['average_load']:g}% average GPU load")
             for key, suffix in [('elapsed', 's'), ('peak_c', '°C peak core'), ('peak_load', '% peak GPU load')]:
                 if result.get(key) is not None:
                     parts.append(f"{result[key]:g}{suffix}")
