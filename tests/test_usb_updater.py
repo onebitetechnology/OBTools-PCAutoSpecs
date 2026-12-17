@@ -87,3 +87,59 @@ def test_usb_download_and_script(usb, monkeypatch):
     release['tag_name']='v2.2.45'
     release['assets'].pop()
     assert not updater.check_for_updates(False)['download_url']
+
+
+def test_usb_install_retry_in_settings(usb, monkeypatch):
+    from PySide6.QtWidgets import QApplication, QMessageBox
+    from dialogs import SettingsDialog
+    app = QApplication.instance() or QApplication([])
+    data = b"verified USB fixture"
+    digest = hashlib.sha256(data).hexdigest()
+    response = Mock(headers={})
+    response.json.return_value = [dict(tag_name='v2.2.46-beta.1', prerelease=True, assets=[
+        dict(name='PCAutoSpec-USB.zip', browser_download_url='https://example.invalid/usb',
+             digest='sha256:'+digest)])]
+    response.__enter__ = Mock(return_value=response)
+    response.__exit__ = Mock(return_value=False)
+    response.iter_content.return_value = [data]
+    monkeypatch.setattr(updater.requests, 'get', Mock(return_value=response))
+    monkeypatch.setattr(updater, '_usb_receipt', None)
+    info = updater.check_for_updates(True)
+    path = Path(updater.download_update(info)['package_path'])
+    worker = Mock()
+    monkeypatch.setattr('dialogs.UpdateCheckWorker', worker)
+    box = Mock()
+    box.exec.return_value = int(QMessageBox.Yes)
+    monkeypatch.setattr('dialogs._make_msgbox', lambda *args: box)
+    launch = Mock(side_effect=RuntimeError('locked'))
+    monkeypatch.setattr('dialogs.launch_pending_update', launch)
+
+    def reopen():
+        return SettingsDialog(dict(settings.DEFAULTS, include_beta_updates=True))
+
+    first = reopen()
+    first._install_update_btn.click()
+    launch.assert_called_once_with(str(path), expected_sha256=digest)
+    assert first._install_update_btn.isEnabled()
+    first.close()
+    second = reopen()
+    assert second._install_update_btn.isEnabled()
+    worker.assert_not_called()
+    second.close()
+    # New process: USB metadata alone never authorizes installation.
+    updater._usb_receipt = None
+    (path.parent/'pending-update.json').write_text('{"version":"9.9.9"}')
+    assert not updater.has_usb_candidate(False)
+    restored = reopen()
+    worker.return_value.start.assert_called_once()
+    assert not restored._install_update_btn.isEnabled()
+    restored._on_update_check_finished(updater.check_for_updates(True))
+    assert restored._install_update_btn.isEnabled()
+    path.write_bytes(b'wrong package')
+    restored._install_update_btn.click()
+    assert worker.return_value.start.call_count == 2
+    restored._on_update_check_finished(updater.check_for_updates(True))
+    assert not restored._install_update_btn.isEnabled()
+    assert restored._download_update_btn.isEnabled()
+    restored.close()
+    app.processEvents()

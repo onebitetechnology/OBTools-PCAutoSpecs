@@ -88,16 +88,80 @@ def test_timeout_skips_and_report_contains_exact_reason(gui):
     assert 'Keyboard Test: Skipped' not in ReportFormatter()._get_critical_issues_list({'AdvancedHealth': {'keyboard_test': result}})
 
 
-def test_gpu_notice_is_nonblocking(gui):
-    parent = StartupDialog()
-    parent._system_specs = {'CPU': 'Intel Core', 'GPU': 'NVIDIA GeForce RTX 3060'}
-    parent._dedicated_gpu_warning_shown = False
-    parent._dedicated_gpu_names = MainWindow._dedicated_gpu_names
-    parent._log_panel = Mock()
-    MainWindow._show_dedicated_gpu_stress_warning_if_needed(parent)
-    assert parent._gpu_notice.isVisible()
-    assert not parent._gpu_notice.isModal()
-    parent._gpu_notice.close()
+@pytest.mark.parametrize('gpu', [
+    'NVIDIA GeForce RTX 3090', 'RTX3090', 'GTX1080', 'AMD Radeon RX7900 XT',
+    'Intel(R) Arc(TM) A770', 'Intel UHD Graphics, NVIDIA GeForce RTX 3060',
+])
+def test_gpu_detection_without_cpu(gpu):
+    assert MainWindow._dedicated_gpu_names({'GPU': gpu})
+
+
+@pytest.mark.parametrize('gpu', [
+    'Unknown', 'Intel UHD Graphics', 'AMD Radeon Graphics', 'Intel Arc Graphics',
+    'Microsoft Basic Display Adapter', 'Remote Display NVIDIA RTX 3090',
+])
+def test_gpu_ignored(gpu):
+    assert not MainWindow._dedicated_gpu_names({'GPU': gpu})
+
+
+def test_gpu_early_acknowledgement_survives_first_scan(scan_window):
+    w = scan_window
+    w.show()
+    gpu = {'GPU': 'RTX3090'}
+    w._inventory = Mock()
+    w._inventory.snapshot.return_value = (gpu, False)
+    w._inventory.progress.return_value = (1, "Laptop", False)
+    w._inventory.take.return_value = gpu
+    setup = StartupDialog(w)
+    setup.open()
+    w._refresh_inventory()
+    assert w._gpu_banner.isVisible() and setup._gpu_action.isVisible()
+    setup._gpu_action.click()
+    assert setup.isVisible() and not w._gpu_banner.isVisible()
+    setup.reject()
+    w._start_spec_collection()
+    w._on_specs_collected(gpu)
+    assert not w._gpu_banner.isVisible()
+    w._keyboard_dialog._skip_btn.click()
+    assert not w._gpu_banner.isVisible()
+    w._start_spec_collection()
+    w._on_specs_collected(gpu)
+    assert w._gpu_banner.isVisible()
+    w._keyboard_dialog._skip_btn.click()
+
+
+def test_gpu_acknowledgement_during_keyboard(scan_window):
+    w = scan_window
+    w.show()
+    w._start_spec_collection()
+    dialog = w._keyboard_dialog
+    w._update_gpu_reminder({'GPU': 'NVIDIA GeForce RTX 3090 - Driver: 123'})
+    assert dialog._gpu_action.isVisible()
+    assert 'RTX 3090' in w._gpu_detail.text()
+    assert 'Driver:' not in w._gpu_detail.text()
+    dialog._gpu_action.click()
+    assert dialog.isVisible() and w._scan_in_progress and not w._gpu_banner.isVisible()
+    w._spec_worker.cancel_scan.assert_not_called()
+    w._on_specs_collected({'GPU': 'RTX3090'})
+    dialog._skip_btn.click()
+    assert not w._gpu_banner.isVisible()
+    w._begin_upload.assert_called_once()
+
+
+def test_gpu_reminder_persists_through_completion(scan_window):
+    w = scan_window
+    w.show()
+    w._device_type = 'Desktop'
+    w._start_spec_collection()
+    w._on_stress_started()
+    w._update_gpu_reminder({'GPU': 'RTX3090'})
+    assert w._stress_dialog._gpu_action.isVisible()
+    w._on_specs_collected({'GPU': 'RTX3090'})
+    assert w._gpu_banner.isVisible() and not w._scan_in_progress
+    w._begin_upload.assert_called_once()
+    original = dict(w._system_specs)
+    w._gpu_ack.click()
+    assert not w._gpu_banner.isVisible() and original == w._system_specs
 
 
 def test_auto_full_report_requires_confirmed_ticket(gui):
@@ -882,3 +946,70 @@ def test_ticket_after_complete_scan(scan_window, monkeypatch, mode):
         call = window._begin_upload.call_args
         assert call.args[0] == '102' and call.kwargs['already_confirmed']
         assert NO_INPUT in call.args[1] and 'Jo' in call.args[1]
+
+
+def test_gpu_first_seen_in_worker(scan_window):
+    from workers import SpecCollectorWorker
+    window = scan_window
+    window.show()
+    worker = SpecCollectorWorker()
+    window._spec_worker = worker
+    window._scan_in_progress = True
+    worker.spec_update.connect(window._on_partial_specs)
+    worker.log_message.connect(window._on_log_message)
+    worker.spec_update.emit({'GPU': 'Intel UHD Graphics'})
+    assert window._gpu_banner.isHidden()
+    worker.log_message.emit('  Dedicated GPU detected (NVIDIA GeForce RTX 3090) — running stress test...\n')
+    assert window._gpu_banner.isVisible() and '3090' in window._gpu_detail.text()
+    window._gpu_ack.click()
+    worker.spec_update.emit({'GPU': 'NVIDIA GeForce RTX 3090'})
+    assert window._gpu_banner.isHidden()
+    window._scan_in_progress = False
+
+
+def test_gpu_partial_before_completion(scan_window):
+    from workers import SpecCollectorWorker
+    window = scan_window
+    window.show()
+    worker = SpecCollectorWorker()
+    window._spec_worker = worker
+    window._scan_in_progress = True
+    worker.spec_update.connect(window._on_partial_specs)
+    worker.spec_update.emit({'GPU': 'RTX3090'})
+    assert window._gpu_banner.isVisible()
+    assert window._scan_in_progress and not window._specs_ready
+    window._scan_in_progress = False
+
+
+def test_vram_opt_in(gui):
+    dlg = StartupDialog()
+    assert not dlg._vram.isChecked()
+    dlg._vram.click()
+    dlg._category_checks['gpu'].setChecked(False)
+    assert not dlg._vram.isEnabled()
+    dlg._category_checks['gpu'].setChecked(True)
+    dlg._name_input.setText('Jo')
+    dlg._device_choice.setCurrentText('Desktop')
+    dlg._scan_only.click()
+    assert dlg.vram_requested
+
+
+def test_vram_defers_upload_and_can_stop(scan_window, monkeypatch):
+    import workers
+    w = scan_window
+    monkeypatch.setattr(workers.VramWorker, 'start', lambda self: None)
+    w._vram_requested = True
+    w._start_spec_collection()
+    w._on_specs_collected({'GPU': 'NVIDIA GeForce RTX 3090'})
+    assert w._vram_worker is None
+    w._keyboard_dialog._idle.timeout.emit()
+    worker = w._vram_worker
+    w._finish_when_ready()
+    w._begin_upload.assert_not_called()
+    w._stop_vram.click()
+    assert worker.stop.is_set()
+    worker.outcome = dict(status='Stopped', reason='Stopped by technician', peak_c=64)
+    worker.finished.emit()
+    w._begin_upload.assert_called_once()
+    assert 'Stopped by technician' in w._begin_upload.call_args.args[1]
+    assert not w._scan_in_progress

@@ -1,4 +1,4 @@
 """
 PC AutoSpec - Source Package
 """
-__version__ = "2.2.45-beta.59"
+__version__ = "2.2.45-beta.60"

@@ -21,6 +21,7 @@ datas = [
 hiddenimports = [
     "pythoncom",
     "pywintypes",
+    "win32job",
     "win32com",
     "win32com.client",
     "wmi",

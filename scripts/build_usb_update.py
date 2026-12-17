@@ -12,7 +12,8 @@ if hashlib.sha256(launcher).hexdigest() != "eeb8b53ac78e3e3e4ec7cc680492888fb604
     raise ValueError("Unexpected USB launcher")
 with zipfile.ZipFile(dest / "PCAutoSpec-USB.zip", "x", zipfile.ZIP_DEFLATED) as out:
     out.writestr("PCAutoSpec.exe", launcher)
-    for name in ("settings", "__init__", "dialogs", "AutoSpecUploaderGUI", "hub_registration", "updater"):
+    for name in ("settings", "__init__", "dialogs", "AutoSpecUploaderGUI", "hub_registration", "updater",
+                 "workers", "report_formatter", "system_specs"):
         path = "src/" + name + ".py"
         data = (root / path).read_bytes()
         compile(data, path, "exec")

@@ -2,6 +2,11 @@
 
 ---
 
+## v2.2.45-beta.60 — Beta
+
+- Persistent dedicated GPU reminder and optional five-minute VRAM test with thermal monitoring and report results.
+- Retry verified USB updates in Settings after an interrupted installation.
+
 ## v2.2.45-beta.59 — Beta
 
 - Select a technician before scanning. Registered drives use the Staff Hub list.

@@ -1020,6 +1020,8 @@ def _get_windows_specs(log_callback=None, progress_callback=None, spec_callback=
     # Build GPUDetails dict from the GPU string for report formatter
     specs['GPUDetails'] = _parse_gpu_details(specs.get('GPU', ''))
 
+    _emit_specs()  # Show the GPU before waiting on temperature and driver queries.
+
     # GPU Detailed Metrics - Temperature, clocks, power, utilization (NVIDIA/AMD)
     if 'gpu' in skip:
         specs['GPUMetrics'] = {}

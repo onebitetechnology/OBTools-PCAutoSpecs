@@ -37,7 +37,7 @@ from settings import (
 )
 from oauth_repairdesk import clear_oauth_tokens, oauth_is_connected, run_oauth_flow
 from repairdesk_api import RepairDeskAPI
-from updater import get_pending_update, launch_pending_update
+from updater import get_pending_update, launch_pending_update, has_usb_candidate
 from workers import UpdateCheckWorker, UpdateDownloadWorker
 
 README_FILENAME = "PC AutoSpec Read Me.md"
@@ -469,6 +469,32 @@ def _style_scan_action(button):
     button.setStyleSheet(style)
 
 
+class _GpuReminderButton(QPushButton):
+    """Mirror the action while a modal test blocks the main banner."""
+
+    def __init__(self, dialog):
+        super().__init__("GPU stress test required  ·  Acknowledge", dialog)
+        self.setAutoDefault(False)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setStyleSheet("""
+            QPushButton { background: #ffb25c; color: #291605; border: none;
+                          border-radius: 4px; font-weight: bold; font-size: 12px;
+                          padding: 6px 10px; }
+            QPushButton:hover { background: #ffcb8d; }
+        """)
+        self.hide()
+        owner = dialog.parent()
+        if hasattr(owner, 'gpu_reminder_changed'):
+            owner.gpu_reminder_changed.connect(self._sync)
+            self.clicked.connect(owner._acknowledge_gpu)
+            self._sync(owner._gpu_reminder)
+
+    def _sync(self, names):
+        self.setToolTip(f"{names} — Optional VRAM test in Job Setup. Check GPU core stability separately. Acknowledging only hides the reminder.")
+        self.setVisible(bool(names))
+
+
 class StartupDialog(QDialog):
     """
     Shown at startup before every scan.
@@ -553,6 +579,8 @@ class StartupDialog(QDialog):
             timer.timeout.connect(update_inventory)
             self.finished.connect(lambda *_: timer.stop())
         hint.setStyleSheet(f"color: {COLORS['text_secondary']}; font-size: 9pt;")
+        self._gpu_action = _GpuReminderButton(self)
+        h_layout.addWidget(self._gpu_action)
         h_layout.addWidget(hint)
         outer.addWidget(header)
 
@@ -682,6 +710,12 @@ class StartupDialog(QDialog):
             QToolButton:focus {{ border-color: {COLORS['primary']}; }}
         """)
         options_row.addWidget(self._more)
+        self.vram_requested = False
+        self._vram = QCheckBox("VRAM test (5 min)")
+        self._vram.setVisible(not completed)
+        self._vram.setToolTip("Loads one dedicated GPU after other checks. Monitor cooling. "
+                              "Stops at 85°C core. Downloads verified memtest_vulkan on first use.")
+        options_row.addWidget(self._vram)
         options_row.addStretch()
         self._options_summary = QLabel()
         self._options_summary.setStyleSheet(f"color: {COLORS['text_secondary']}; font-size: 9pt;")
@@ -781,6 +815,8 @@ class StartupDialog(QDialog):
             groups.append((grid, checks))
             body_layout.addLayout(grid)
 
+        self._vram.setStyleSheet(checkbox_style)
+        self._category_checks['gpu'].toggled.connect(self._vram.setEnabled)
         speed = self._category_checks['internet_speed']
         speed.setToolTip("Cloudflare download and upload test. Up to 64 MB of test data. Uncheck on metered connections.")
         network = self._category_checks['network']
@@ -852,7 +888,7 @@ class StartupDialog(QDialog):
         self._device_choice.setEnabled(rescan)
         if not rescan:
             self._device_choice.setCurrentText(self.parent()._device_type)
-        for widget in (self._scan_only, self._scan_options, self._tests):
+        for widget in (self._scan_only, self._scan_options, self._tests, self._vram):
             widget.setVisible(rescan)
         self._start_btn.setText("Scan && Upload" if rescan else "Upload Existing Results")
         self._start_btn.setToolTip("Run the selected tests and upload to the confirmed ticket."
@@ -1053,6 +1089,8 @@ class StartupDialog(QDialog):
                 key for key, cb in self._category_checks.items()
                 if not cb.isChecked() or not cb.isEnabled()
             }
+        self.vram_requested = (not self.reuse_results and self._vram.isChecked()
+                               and 'gpu' not in self.skip_categories)
         self.device_type = self._device_choice.currentText()
         s = load_settings()
         if self._tech_mode == 'hub':
@@ -1252,6 +1290,8 @@ class KeyboardTestDialog(ScreenFitDialog):
         )
         header_layout.addWidget(title)
         header_layout.addStretch()
+        self._gpu_action = _GpuReminderButton(self)
+        header_layout.addWidget(self._gpu_action)
         outer.addWidget(header)
 
         content = QWidget()
@@ -3861,6 +3901,14 @@ class SettingsDialog(QDialog):
         if portable_updates_enabled():
             self._set_update_status("USB updates enabled. Check GitHub for a newer portable version.", COLORS['text_secondary'])
         pending = get_pending_update()
+        if portable_updates_enabled():
+            beta = self._include_beta_updates_cb.isChecked()
+            if pending and not beta and '-' in pending['version']:
+                pending = None
+            if not pending and has_usb_candidate(beta):
+                self._on_check_updates()
+                self._set_update_status("Verifying the downloaded USB update…", COLORS['warning'])
+                return
         if pending:
             self._update_info.update({
                 'supported': True,
@@ -3868,6 +3916,7 @@ class SettingsDialog(QDialog):
                 'downloaded': True,
                 'package_path': pending.get('package_path') or pending.get('installer_path'),
                 'latest_version': pending.get('version'),
+                'sha256': pending.get('sha256'),
                 'installer_path': pending.get('installer_path'),
                 'package_kind': pending.get('package_kind', 'installer'),
                 'message': (
@@ -4016,7 +4065,12 @@ class SettingsDialog(QDialog):
         try:
             launch_pending_update(package_path, expected_sha256=self._update_info.get('sha256'))
         except Exception as e:
-            self._set_update_status(f"Could not launch update: {e}", COLORS['error'])
+            if portable_updates_enabled() and not get_pending_update():
+                self._update_info.update(downloaded=False, available=False)
+                self._refresh_update_buttons()
+                self._on_check_updates()
+                return
+            self._set_update_status(f"Could not launch update: {e}. Retry with Install Update Now.", COLORS['error'])
             return
 
         self.accept()
@@ -4108,6 +4162,9 @@ class StressTestDialog(QDialog):
             f"color: {COLORS['header_text']}; font-size: 13px; font-weight: bold;")
         h_lay.addWidget(self._header_lbl)
         outer.addWidget(header)
+        self._gpu_action = _GpuReminderButton(self)
+        outer.addWidget(self._gpu_action)
+        self.setFixedHeight(332)
 
         # ── Body ──────────────────────────────────────────────────
         body = QVBoxLayout()

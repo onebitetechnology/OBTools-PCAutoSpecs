@@ -58,6 +58,7 @@ from dialogs import (
 )
 from updater import launch_pending_update
 from workers import (
+    VramWorker,
     SpecCollectorWorker, UploadWorker, GpuMonitorWorker,
     UpdateCheckWorker, UpdateDownloadWorker,
 )
@@ -158,6 +159,7 @@ class MainWindow(QMainWindow):
     """Top-level application window."""
 
     registration_name_ready = Signal(str, str)
+    gpu_reminder_changed = Signal(str)
 
     def __init__(self, log_file=None):
         super().__init__()
@@ -199,7 +201,10 @@ class MainWindow(QMainWindow):
         self._startup_update_info = None
         self._startup_update_prompt_shown = False
         self._startup_dialog_open = False
-        self._dedicated_gpu_warning_shown = False
+        self._vram_worker = None
+        self._vram_requested = False
+        self._gpu_reminder = ""
+        self._gpu_acknowledged = False
 
         # Job context — set by StartupDialog, carried into scan + report
         self._job_tech_name     = ''
@@ -273,10 +278,33 @@ class MainWindow(QMainWindow):
 
         root_layout.addWidget(header)
 
-        # ── Notification bar slot ─────────────────────────────────
-        self._notification_slot = QVBoxLayout()
-        self._notification_slot.setContentsMargins(0, 0, 0, 0)
-        root_layout.addLayout(self._notification_slot)
+        # A permanent row in the window, never a separate timed popup.
+        self._gpu_banner = QFrame()
+        self._gpu_banner.setObjectName("gpuBanner")
+        self._gpu_banner.setStyleSheet("""
+            QFrame#gpuBanner { background: #422712; border-bottom: 1px solid #bd6a22; }
+            QLabel { background: transparent; border: none; color: #ffdfba; }
+            QPushButton { background: #ffb25c; color: #291605; border: none;
+                          border-radius: 5px; font-weight: bold; padding: 8px 16px; }
+            QPushButton:hover { background: #ffcb8d; }
+        """)
+        row = QHBoxLayout(self._gpu_banner)
+        row.setContentsMargins(22, 10, 22, 10)
+        row.setSpacing(18)
+        title = QLabel("GPU stress test required")
+        title.setStyleSheet("color: #ffb25c; font-size: 15px; font-weight: bold;")
+        row.addWidget(title)
+        self._gpu_detail = QLabel()
+        self._gpu_detail.setTextFormat(Qt.PlainText)
+        self._gpu_detail.setWordWrap(True)
+        row.addWidget(self._gpu_detail, 1)
+        self._gpu_ack = QPushButton("Acknowledge")
+        self._gpu_ack.setCursor(Qt.PointingHandCursor)
+        self._gpu_ack.setToolTip("Dismiss the reminder without marking the test as passed.")
+        self._gpu_ack.clicked.connect(self._acknowledge_gpu)
+        row.addWidget(self._gpu_ack)
+        self._gpu_banner.hide()
+        root_layout.addWidget(self._gpu_banner)
 
         # ── Content area (splitter) ───────────────────────────────
         content = QWidget()
@@ -304,6 +332,10 @@ class MainWindow(QMainWindow):
         self._status_bar = QStatusBar()
         self.setStatusBar(self._status_bar)
         self._status_bar.showMessage("Ready")
+        self._stop_vram = QPushButton("Stop VRAM test")
+        self._stop_vram.clicked.connect(self._stop_vram_test)
+        self._status_bar.addPermanentWidget(self._stop_vram)
+        self._stop_vram.hide()
         self._cancel_hint = QPushButton("Cancel scan  (Esc)")
         self._cancel_hint.setObjectName("secondary")
         self._cancel_hint.clicked.connect(self._ask_cancel_scan)
@@ -363,6 +395,7 @@ class MainWindow(QMainWindow):
             self._inventory_timer.stop()
             logging.info("Startup inventory completed with %d details", len(values))
         if done or len(values) != self._inventory_count:
+            self._update_gpu_reminder(values)
             self._info_panel.show_inventory(values, done)
             self._inventory_count = len(values)
 
@@ -711,6 +744,7 @@ class MainWindow(QMainWindow):
             else:
                 self._status_bar.showMessage("Unable to verify the scan or ticket. Reopen Job Setup.")
             return
+        self._vram_requested = dlg.vram_requested
         self._job_skip_cats   = dlg.skip_categories
         self._job_quick_upload = dlg.quick_upload_requested
         self._auto_upload = dlg.auto_upload
@@ -774,6 +808,8 @@ class MainWindow(QMainWindow):
             return
         self._cancelling = True
         self._auto_upload = self._job_quick_upload = False
+        self._vram_requested = False
+        self._stop_vram_test()
         self._spec_worker.cancel_scan()
         self._cancel_hint.hide()
         self._finish_lhm_sensor_wait()
@@ -789,7 +825,7 @@ class MainWindow(QMainWindow):
 
     def _wait_for_cancel(self):
         # Never destroy a running QThread or start another scan over its work.
-        if self._spec_worker.isRunning():
+        if self._spec_worker.isRunning() or self._vram_worker is not None:
             QTimer.singleShot(75, self._wait_for_cancel)
             return
         self._end_scan()
@@ -820,9 +856,12 @@ class MainWindow(QMainWindow):
         self._keyboard_result = None
         self._specs_ready = False
         self._job_skip_cats.update(device_policy(self._device_type)[1])
+        # Acknowledging during the first Job Setup counts for that scan.
+        if getattr(self, '_scan_id', None):
+            self._gpu_acknowledged = False
+            self._set_gpu_reminder("")
         self._scan_id = str(uuid4())
         self._uploaded_ticket = None
-        self._dedicated_gpu_warning_shown = False
         self._info_panel.set_job_button_enabled(False)
         if not self._job_quick_upload and not self._lhm_launched:
             self._start_lhm()
@@ -845,6 +884,7 @@ class MainWindow(QMainWindow):
         inventory = self._inventory.take() if self._inventory else {}
         self._inventory = None
         if inventory:
+            self._update_gpu_reminder(inventory)
             self._log_panel.append(f"  Reusing {len(inventory)} hardware details collected during setup.\n", 'info')
         self._spec_worker = SpecCollectorWorker(
             skip_categories=self._job_skip_cats, device_type=self._device_type, inventory=inventory,
@@ -867,6 +907,7 @@ class MainWindow(QMainWindow):
 
     def _on_partial_specs(self, specs):
         if self._scan_in_progress and not self._cancelling and self.sender() is self._spec_worker:
+            self._update_gpu_reminder(specs)
             self._info_panel.update_from_specs(specs)
 
     def _on_stress_started(self):
@@ -913,6 +954,13 @@ class MainWindow(QMainWindow):
         self._log_panel.append(msg)
         # Update spinner with primary lines only (not indented sub-details)
         stripped = msg.strip()
+        # Older USB collectors expose the secondary nvidia-smi/WMI discovery
+        # only through this progress message. Keep it out of the report data.
+        if (self._scan_in_progress and not self._cancelling and not self._gpu_reminder
+                and self.sender() is self._spec_worker):
+            name = stripped.removeprefix("Dedicated GPU detected (")
+            if name != stripped and ") — running stress test" in name:
+                self._update_gpu_reminder({"GPU": name.partition(") — running stress test")[0]})
         if stripped and not msg.startswith('  '):
             self._info_panel.spinner.set_phase(stripped)
 
@@ -923,6 +971,7 @@ class MainWindow(QMainWindow):
         self._specs_ready = True
         self._job_skip_cats.update(specs.get('_job_skip_cats', ()))
         self._system_specs = specs
+        self._update_gpu_reminder(specs)
         self._info_panel.spinner.stop()
         self._info_panel.update_from_specs(specs)
         self._info_panel.set_button_text("Scan Summary / Upload")
@@ -951,9 +1000,45 @@ class MainWindow(QMainWindow):
         if (self._cancelling or self._cancel_prompt is not None or not self._scan_in_progress
                 or not self._specs_ready or self._keyboard_dialog is not None):
             return
+        if self._vram_worker is not None:
+            return
+        if self._vram_requested:
+            self._vram_requested = False
+            names = self._dedicated_gpu_names(self._system_specs)
+            if len(names) == 1:
+                worker = self._vram_worker = VramWorker(names[0], self)
+                worker.progress.connect(self._status_bar.showMessage)
+                worker.finished.connect(self._vram_finished)
+                self._stop_vram.show()
+                self._info_panel.set_button_text("Testing VRAM…")
+                worker.start()
+                return
+            self._record_vram(dict(status="Unavailable", reason="Requires one dedicated GPU"))
         if self._keyboard_result is not None:
             self._apply_keyboard_test_result(self._keyboard_result)
         self._finalize_scan_ready_state()
+
+    def _stop_vram_test(self):
+        if self._vram_worker is not None:
+            self._vram_worker.stop.set()
+            self._stop_vram.hide()
+
+    def _record_vram(self, result):
+        self._system_specs['VRAMTest'] = result
+        message = f"VRAM test — {result['status']} · {result['reason']}"
+        if result.get('peak_c') is not None:
+            message += f" · Peak core {result['peak_c']:g}°C"
+        logging.info("%s", message)
+        self._log_panel.append("  " + message + "\n", 'success' if result['status'] == 'Passed' else 'warning')
+
+    def _vram_finished(self):
+        worker, self._vram_worker = self._vram_worker, None
+        self._stop_vram.hide()
+        worker.deleteLater()
+        if not self._cancelling:
+            self._record_vram(worker.outcome or dict(status="Incomplete", reason="No verdict"))
+            self._info_panel.set_button_text("Scan Summary / Upload")
+            self._finish_when_ready()
 
     def _finalize_scan_ready_state(self):
         self._end_scan()
@@ -961,7 +1046,6 @@ class MainWindow(QMainWindow):
             self._completed_scan_at = datetime.now().strftime("%H:%M:%S")
         self._info_panel.set_job_button_enabled(True)
         self._info_panel.set_button_enabled(True)
-        self._show_dedicated_gpu_stress_warning_if_needed()
 
         if self._job_quick_upload and self._job_upload_scope == UPLOAD_SCOPE_OVERVIEW and self._job_ticket_id:
             self._quick_upload_system_overview()
@@ -997,22 +1081,18 @@ class MainWindow(QMainWindow):
         """Return likely dedicated GPUs from the collected GPU summary string."""
         import re
 
-        cpu_text = str(specs.get('CPU') or '').strip().lower()
-        if not cpu_text or cpu_text in ('unknown', 'test skipped'):
-            return []
-
         gpu_text = str(specs.get('GPU') or '').strip()
         if not gpu_text or gpu_text.lower() in ('unknown', 'test skipped', 'no discrete gpu detected'):
             return []
 
         ignored_terms = (
-            'intel', 'microsoft basic display', 'remote display',
+            'microsoft basic display', 'remote display',
             'vmware', 'virtualbox', 'parallels', 'citrix', 'displaylink',
             'usb display', 'rdp',
         )
         dedicated_patterns = (
-            r'\bnvidia\b', r'\bgeforce\b', r'\brtx\b', r'\bgtx\b',
-            r'\bquadro\b', r'\btesla\b', r'\bradeon\s+rx\b',
+            r'\bnvidia\b', r'\bgeforce\b', r'\b(?:rtx|gtx)(?=\b|\d)', r'\bintel(?:\(r\))? arc(?:\(tm\))? [ab]\d{3}\b',
+            r'\bquadro\b', r'\btesla\b', r'\bradeon\s+rx(?=\b|\d)',
             r'\bradeon\s+pro\b', r'\bfirepro\b', r'\bradeon\s+hd\b',
             r'\bradeon\s+r[579]\b',
         )
@@ -1032,47 +1112,33 @@ class MainWindow(QMainWindow):
 
         return dedicated
 
-    def _show_dedicated_gpu_stress_warning_if_needed(self):
-        if self._dedicated_gpu_warning_shown:
-            return
+    def _set_gpu_reminder(self, names):
+        self._gpu_reminder = names
+        self._gpu_detail.setText(
+            f"{names}  ·  Optional VRAM test in Job Setup. Check GPU core stability separately. "
+            "Monitor temperatures before signing off.")
+        self._gpu_banner.setVisible(bool(names))
+        self.gpu_reminder_changed.emit(names)
 
-        dedicated_gpus = self._dedicated_gpu_names(self._system_specs)
-        if not dedicated_gpus:
+    def _update_gpu_reminder(self, specs):
+        if self._gpu_acknowledged:
             return
-
-        self._dedicated_gpu_warning_shown = True
-        gpu_list = "\n".join(f"- {name}" for name in dedicated_gpus)
-        message = (
-            "Dedicated graphics card detected:\n\n"
-            f"{gpu_list}\n\n"
-            "IMPORTANT: The PC AutoSpec basic tests are not enough for final "
-            "thermal validation on systems with dedicated graphics.\n\n"
-            "The tech MUST run a separate combined stress test outside PC AutoSpec:\n"
-            "- FurMark running for GPU load\n"
-            "- AIDA64 running for CPU/system load and temperature monitoring\n\n"
-            "Watch CPU and GPU temperatures while both tools are running before "
-            "passing the unit."
-        )
-        logging.warning(
-            "Dedicated GPU detected; external FurMark + AIDA64 combined stress test required: %s",
-            ", ".join(dedicated_gpus),
-        )
+        names = ", ".join(self._dedicated_gpu_names(specs))
+        if not names or names == self._gpu_reminder:
+            return
+        self._set_gpu_reminder(names)
+        logging.warning("Dedicated GPU detected, external stress test required: %s", names)
         self._log_panel.append(
-            "  Dedicated GPU detected - run FurMark + AIDA64 combined stress test before passing\n",
-            'warning',
-        )
-        box = _make_msgbox(
-            self,
-            "Dedicated GPU Stress Test Required",
-            message,
-            buttons=QMessageBox.StandardButton.Ok,
-            default=QMessageBox.StandardButton.Ok,
-        )
-        box.setIcon(QMessageBox.Icon.Warning)
-        box.setWindowModality(Qt.WindowModality.NonModal)
-        self._gpu_notice = box
-        box.show()
-        QTimer.singleShot(15000, box.close)
+            f"  GPU stress test required for {names}. Check GPU core stability separately.\n", 'warning')
+
+    def _acknowledge_gpu(self):
+        if not self._gpu_reminder:
+            return
+        self._gpu_acknowledged = True
+        self._set_gpu_reminder("")
+        logging.info("GPU reminder acknowledged. No external result recorded.")
+        self._log_panel.append(
+            "  GPU reminder acknowledged. No external test result recorded.\n", 'info')
 
     def _run_keyboard_test_workflow(self):
         dlg = KeyboardTestDialog(parent=self)

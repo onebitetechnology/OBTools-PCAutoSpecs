@@ -6,7 +6,7 @@ on:
     branches:
       - main
       - codex/beta-55-test-build
-      - codex/beta-59-technicians
+      - codex/beta-60-vram
     tags:
       - "v*"
 
@@ -55,15 +55,15 @@ jobs:
           }
           Compress-Archive -Path "dist\PCAutoSpec\*" -DestinationPath "release\PCAutoSpec-portable.zip"
 
-      - name: Build beta.59 USB update
-        if: github.ref_name == 'v2.2.45-beta.59' || github.ref_name == 'codex/beta-59-technicians'
+      - name: Build beta.60 USB update
+        if: github.ref_name == 'v2.2.45-beta.60' || github.ref_name == 'codex/beta-60-vram'
         run: python scripts/build_usb_update.py
 
       - name: Publish GitHub Release assets
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          body_path: beta59.md
+          body_path: beta60.md
           fail_on_unmatched_files: true
           prerelease: ${{ contains(github.ref_name, '-beta') || contains(github.ref_name, '-rc') }}
           files: |

@@ -182,11 +182,42 @@ def _clear_pending_metadata() -> None:
             logging.debug("Could not clear pending update metadata")
 
 
+# Keep the release digest in memory only. A writable USB sidecar cannot
+# establish trust for a package that will run with administrator privileges.
+_usb_receipt = None
+
+
+def _remember_usb_package(path, version, digest):
+    global _usb_receipt
+    _usb_receipt = (path, version, digest)
+
+
+def has_usb_candidate(include_beta):
+    """A filename may trigger a fresh release check, never an install."""
+    if not portable_updates_enabled():
+        return False
+    for path in _download_root().glob("PCAutoSpec-portable-*.zip"):
+        match = re.fullmatch(r"PCAutoSpec-portable-(\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?)\.zip", path.name)
+        if (match and (include_beta or "-" not in match[1])
+                and _version_key(match[1]) > _version_key(APP_VERSION) and path.is_file()):
+            return True
+    return False
+
+
 def get_pending_update() -> Optional[Dict]:
-    """Return pending downloaded update metadata if it still exists on disk."""
+    """Restore the current session's USB download or a desktop installer."""
     if portable_updates_enabled():
-        # A USB update must be matched to fresh release metadata, never to
-        # pending installer state left by another copy on the host PC.
+        receipt = _usb_receipt
+        if receipt:
+            path, version, digest = receipt
+            try:
+                if (path == _download_root() / f"PCAutoSpec-portable-{version}.zip"
+                        and _version_key(version) > _version_key(APP_VERSION)
+                        and path.is_file() and _file_digest(path) == digest):
+                    return dict(version=version, package_path=str(path), installer_path=str(path),
+                                sha256=digest, package_kind="portable")
+            except OSError:
+                logging.debug("USB download no longer readable")
         return None
     path = _pending_metadata_path()
     if not path.exists():
@@ -263,7 +294,7 @@ def check_for_updates(include_prereleases: Optional[bool] = None, timeout: int =
                             else "Automatic update download is currently supported on Windows only.")
         return state
 
-    pending = get_pending_update()
+    pending = None if portable_updates_enabled() else get_pending_update()
     if pending:
         pending_version = pending.get("version")
         if _version_key(pending_version) > _version_key(APP_VERSION):
@@ -296,6 +327,10 @@ def check_for_updates(include_prereleases: Optional[bool] = None, timeout: int =
         state["message"] = f"Update check failed: {e}"
         return state
 
+    if portable_updates_enabled():
+        # A newer successful feed response supersedes the previous receipt.
+        global _usb_receipt
+        _usb_receipt = None
     release_data = _select_release(releases, include_prereleases)
     if not release_data:
         state["message"] = (
@@ -365,6 +400,7 @@ def check_for_updates(include_prereleases: Optional[bool] = None, timeout: int =
         state["sha256"] = digest.split(":")[1]
         cached = _download_root() / f"PCAutoSpec-portable-{latest_version}.zip"
         if cached.is_file() and _file_digest(cached) == state["sha256"]:
+            _remember_usb_package(cached, latest_version, state["sha256"])
             state.update(downloaded=True, package_path=str(cached), installer_path=str(cached))
     state["download_url"] = package_asset.get("browser_download_url")
     state["package_kind"] = package_kind
@@ -452,7 +488,9 @@ def download_update(
         "package_kind": package_kind,
         "downloaded_at": datetime.utcnow().isoformat(timespec="seconds") + "Z",
     }
-    if not portable_updates_enabled():
+    if portable_updates_enabled():
+        _remember_usb_package(package_path, latest_version, update_info["sha256"])
+    else:
         _save_pending_metadata(metadata)
 
     package_label = "Portable update" if package_kind == "portable" else "Update"
