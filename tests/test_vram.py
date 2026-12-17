@@ -80,11 +80,11 @@ def test_pinned_cache(monkeypatch, tmp_path):
 def test_child_exits_when_job_closes():
     import win32job
     job = w._vram_job()
-    with subprocess.Popen([sys.executable, '-c', 'import time;time.sleep(15)']) as proc:
+    with subprocess.Popen([sys.executable, '-c', 'import time;time.sleep(15);raise SystemExit(123)']) as proc:
         try:
             win32job.AssignProcessToJobObject(job, int(proc._handle))
-            job.Close()
-            assert proc.wait(timeout=5) != 0
+            assert proc.poll() is None            job.Close()
+            assert proc.wait(timeout=5) != 123
         finally:
             if proc.poll() is None:
                 proc.kill()
