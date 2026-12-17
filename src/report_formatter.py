@@ -1595,6 +1595,8 @@ class ReportFormatter:
             content.append("<strong>WiFi:</strong> Adapter present but not connected")
         elif wifi_status == 'permission_required':
             content.append("<strong>WiFi:</strong> Windows Location permission required to read WiFi details")
+        elif wifi.get('detail'):
+            content.append(f"<strong>WiFi:</strong> {escape(wifi['detail'])}")
         elif wifi_status == 'no_adapter':
             content.append("<strong>WiFi:</strong> No wireless adapter detected")
 

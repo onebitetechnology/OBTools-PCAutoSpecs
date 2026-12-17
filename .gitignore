@@ -24,3 +24,6 @@ venv/
 pcautospec-device.json
 .pcautospec-hub-required
 .pcautospec-label.json
+
+# Portable diagnostic reports
+Saved Reports/

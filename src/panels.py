@@ -1111,7 +1111,10 @@ class SystemInfoPanel(QWidget):
             sec.add_group_gap()
             sec.add_info_row('WiFi', 'Windows Location permission required to read WiFi details',
                              color=COLORS['warning'])
-        elif wifi_status == 'no_adapter' and specs.get('SystemType') == 'Laptop':
+        elif wifi.get('detail'):
+            sec.add_group_gap()
+            sec.add_info_row('WiFi', wifi['detail'], color=COLORS['warning'])
+        elif wifi_status == 'no_adapter':
             sec.add_group_gap()
             sec.add_info_row('WiFi', 'No wireless adapter detected',
                              color=COLORS['warning'])

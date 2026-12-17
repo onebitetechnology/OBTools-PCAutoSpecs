@@ -51,6 +51,7 @@ class HubTechnicians(QComboBox):
         self._editing = False
         self._received = False
         self.local_only = False
+        self.hub_unavailable = False
         self._allow_local = allow_local
         self._previous = previous
         self.addItem('Loading technicians…', None)
@@ -77,6 +78,7 @@ class HubTechnicians(QComboBox):
                 rows = None
         except hub.RegistrationError:
             rows = None
+        self.hub_unavailable = rows is None
         self.clear()
         if not rows and self._allow_local:
             # The kit must still work offline. Typed names never authorize uploads.
@@ -583,6 +585,14 @@ class StartupDialog(QDialog):
         h_layout.addWidget(self._gpu_action)
         h_layout.addWidget(hint)
         outer.addWidget(header)
+        self.update_action = QPushButton()
+        self.update_action.setAutoDefault(False)
+        self.update_action.setCursor(Qt.PointingHandCursor)
+        self.update_action.setStyleSheet(
+            "QPushButton {background:#164e63;color:white;padding:7px;font-weight:bold;border:0;}"
+            "QPushButton:hover {background:#0e7490;}")
+        self.update_action.hide()
+        outer.addWidget(self.update_action)
 
         # ── Scrollable body ───────────────────────────────────────
         scroll = QScrollArea()
@@ -661,6 +671,14 @@ class StartupDialog(QDialog):
             self._name_combo = None
             self._tech_mode = 'text'
 
+        self.save_password = None
+        self._offline_label = QLabel()
+        self._offline_label.setStyleSheet(f"color: {COLORS['warning']}; font-weight: bold;")
+        self._offline_label.setWordWrap(True)
+        self._offline_label.hide()
+        body_layout.addWidget(self._offline_label)
+        if self._tech_mode == 'hub':
+            self._name_input.ready.connect(self._show_hub_state)
         self._ticket_input = QLineEdit()
         self._ticket_input.setPlaceholderText("Optional for local scans")
         self._ticket_input.setFixedHeight(36)
@@ -759,6 +777,9 @@ class StartupDialog(QDialog):
         bulk_row.setSpacing(8)
         bulk_row.addWidget(self._overview)
         bulk_row.addStretch()
+        self._save_later = QCheckBox("Save after Scan Only")
+        self._save_later.setToolTip("Encrypt a portable report in the Saved Reports folder beside the app.")
+        body_layout.addWidget(self._save_later)
         for text, checked in (("Select All", True), ("Deselect All", False)):
             button = QPushButton(text)
             button.setObjectName("secondary")
@@ -815,6 +836,7 @@ class StartupDialog(QDialog):
             groups.append((grid, checks))
             body_layout.addLayout(grid)
 
+        self._save_later.setStyleSheet(checkbox_style)
         self._vram.setStyleSheet(checkbox_style)
         self._category_checks['gpu'].toggled.connect(self._vram.setEnabled)
         speed = self._category_checks['internet_speed']
@@ -857,6 +879,11 @@ class StartupDialog(QDialog):
         for button in (self._scan_only, self._start_btn):
             _style_scan_action(button)
             btn_row.addWidget(button, 1)
+        self._saved_reports = QPushButton("Saved Reports")
+        self._saved_reports.setObjectName("secondary")
+        self._saved_reports.clicked.connect(self._browse_reports)
+        btn_row.addWidget(self._saved_reports)
+        self._refresh_saved_count()
 
         outer.addWidget(footer, 0)
         footer.raise_()
@@ -882,12 +909,40 @@ class StartupDialog(QDialog):
             check.toggled.connect(self._refresh_start_button)
         self._refresh_start_button()
 
+    def _refresh_saved_count(self):
+        import hub_registration as hub
+        try:
+            files = hub.saved_reports()
+            pending = sum(p.suffix != '.sent' for p in files)
+            self._saved_reports.setVisible(bool(files))
+            self._saved_reports.setText(f"Saved Reports ({pending})" if pending else "Saved Reports")
+        except (OSError, hub.SavedReportError):
+            self._saved_reports.setText("Check USB")
+
+    def _browse_reports(self):
+        dlg = SavedReportsDialog(self)
+        dlg.exec()
+        dlg.deleteLater()
+        self._refresh_saved_count()
+
+    def _show_hub_state(self, *_):
+        local = self._name_input.local_only
+        self._offline_label.setVisible(local)
+        self._offline_label.setText(
+            "Staff Hub unavailable · Type your name to scan offline."
+            if self._name_input.hub_unavailable else
+            "No technicians on the roster · Scan Only")
+        owner = self.parent()
+        if owner is not None and hasattr(owner, '_hub_status'):
+            owner._hub_status.setText("Staff Hub unavailable · Scan Only" if local else "Staff Hub connected")
+        self._refresh_start_button()
+
     def _change_scan_mode(self, rescan):
         self.reuse_results = not rescan
         self._device_choice.setEnabled(rescan)
         if not rescan:
             self._device_choice.setCurrentText(self.parent()._device_type)
-        for widget in (self._scan_only, self._scan_options, self._tests, self._vram):
+        for widget in (self._scan_only, self._scan_options, self._save_later, self._tests, self._vram):
             widget.setVisible(rescan)
         self._refresh_start_button()
         if self._more.isChecked():
@@ -1178,6 +1233,10 @@ class StartupDialog(QDialog):
                 self._tech_field.setFocus()
                 return
         self.upload_scope = UPLOAD_SCOPE_OVERVIEW if overview else UPLOAD_SCOPE_FULL
+        if not upload and self._save_later.isChecked():
+            self.save_password = report_passphrase(self, creating=True)
+            if not self.save_password:
+                return
         self.auto_upload = upload and not overview
         self._collect_results()
         self.accept()
@@ -4523,3 +4582,237 @@ class _TechEditDialog(QDialog):
         self.tech_name = name
         self.api_key = key
         self.accept()
+
+
+def report_passphrase(parent, creating=False):
+    title = 'Save encrypted report' if creating else 'Unlock saved report'
+    prompt = ('Use at least 12 characters. You will need this passphrase on the other PC.\n'
+              'It cannot be recovered. Do not use your Staff Hub password.' if creating
+              else 'Enter the passphrase used when saving this report.')
+    value, ok = QInputDialog.getText(parent, title, prompt, QLineEdit.Password)
+    if not ok:
+        return None
+    if creating:
+        if len(value.strip()) < 12:
+            QMessageBox.warning(parent, title, 'Use a passphrase of at least 12 characters.')
+            return None
+        repeat, ok = QInputDialog.getText(parent, title, 'Confirm passphrase', QLineEdit.Password)
+        if not ok or value != repeat:
+            QMessageBox.warning(parent, title, 'Report not saved. Passphrases did not match.')
+            return None
+    return value
+
+
+def deferred_note(record, uploader):
+    from html import escape
+    from html.parser import HTMLParser
+
+    class ReportMarkup(HTMLParser):
+        def handle_starttag(self, tag, attrs):
+            if tag in ('div', 'strong', 'em', 'br', 'b', 'i', 'span'):
+                parts.append(f'<{tag}>')
+
+        def handle_endtag(self, tag):
+            if tag in ('div', 'strong', 'em', 'b', 'i', 'span'):
+                parts.append(f'</{tag}>')
+
+        def handle_data(self, text):
+            parts.append(escape(text, quote=False))
+
+    parts = []
+    parser = ReportMarkup()
+    parser.feed(record['note'])
+    parser.close()
+    note = ''.join(parts)
+    marker = 'Version ' + record['version'] + '<br>'
+    if marker not in note:
+        raise ValueError('Invalid report header')
+    header = (f"Version {escape(record['version'])}. Uploaded by: {escape(uploader)}<br>"
+              f"Scanned by: {escape(record['technician'])} · {escape(record['time'])}<br>")
+    if record['notes']:
+        header += '<strong>Technician notes:</strong> ' + escape(record['notes']).replace('\n', '<br>') + '<br>'
+    return note.replace(marker, header, 1)
+
+
+class SavedReportsDialog(ScreenFitDialog):
+    preferred_size = (820, 650)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle('Saved Reports')
+        self.record = self.path = self.worker = None
+        layout = QVBoxLayout(self)
+        self.files = QComboBox()
+        self.files.currentIndexChanged.connect(self._reset)
+        self.unlock = QPushButton('Unlock')
+        self.unlock.clicked.connect(self._unlock)
+        self.remove = QPushButton('Remove…')
+        self.remove.clicked.connect(self._remove)
+        line = QHBoxLayout()
+        line.addWidget(self.files, 1)
+        line.addWidget(self.unlock)
+        line.addWidget(self.remove)
+        layout.addLayout(line)
+        self.message = QLabel()
+        self.message.setWordWrap(True)
+        self.message.setTextFormat(Qt.PlainText)
+        layout.addWidget(self.message)
+        self.preview = QTextEdit()
+        self.preview.setReadOnly(True)
+        layout.addWidget(self.preview)
+        self.tech = HubTechnicians(self)
+        self.tech.ready.connect(self._refresh)
+        self.tech.currentIndexChanged.connect(self._refresh)
+        self.ticket = QLineEdit()
+        self.ticket.setPlaceholderText('Ticket number')
+        self.ticket.textChanged.connect(self._refresh)
+        self.send = QPushButton('Review ticket…')
+        self.send.clicked.connect(self._send)
+        self.close_button = QPushButton('Close')
+        self.close_button.clicked.connect(self.reject)
+        line = QHBoxLayout()
+        for widget in (self.tech, self.ticket, self.send, self.close_button):
+            line.addWidget(widget)
+        layout.addLayout(line)
+        for button in self.findChildren(QPushButton):
+            button.setAutoDefault(False)
+        self._list()
+
+    def _list(self):
+        import hub_registration as hub
+        from datetime import datetime
+        self.files.clear()
+        try:
+            for path in hub.saved_reports():
+                status = {'.sent': 'Sent', '.review': 'Check delivery', '.pending': 'Pending'}[path.suffix]
+                date = datetime.fromtimestamp(path.stat().st_mtime).strftime('%Y-%m-%d %H:%M')
+                self.files.addItem(f'{status}   ·   {date}   ·   {path.stem[:8]}', path)
+            self._reset()
+        except (OSError, hub.SavedReportError):
+            self._reset()
+            self.message.setText('Could not read reports. Check the USB.')
+
+    def _reset(self, *_):
+        self.password = self.record = self.path = None
+        self.ticket.clear()
+        self.preview.clear()
+        self.message.setText('Unlock a report to check the original machine and scan time.' if self.files.count()
+                             else 'No reports saved on this drive.')
+        self.unlock.setEnabled(bool(self.files.count()))
+        self.remove.setEnabled(False)
+        self._refresh()
+
+    def _unlock(self):
+        import hub_registration as hub
+        from html import unescape
+        password = report_passphrase(self)
+        if password is None:
+            return
+        try:
+            self._reset()
+            path = self.files.currentData()
+            record = hub.unlock_report(path, password)
+            note = deferred_note(record, record.get('uploader', 'Selected at upload'))
+        except (ValueError, OSError, AttributeError, RecursionError, hub.SavedReportError):
+            self.message.setText('Cannot unlock the report. Check the passphrase and USB.')
+            return
+        self.password = password
+        self.record, self.path = record, path
+        self.preview.setPlainText(unescape(re.sub('<[^>]*>', '', note.replace('<br>', '\n'))))
+        self.ticket.setText(record['ticket'])
+        self.remove.setEnabled(True)
+        self.message.setText({'.pending': 'Check the machine and serial number before choosing a ticket.',
+                              '.sent': 'Delivery verified. This report cannot be uploaded again.',
+                              '.review': 'Delivery uncertain. Check RepairDesk for this scan before retrying.'}[path.suffix])
+        self._refresh()
+
+    def _refresh(self, *_):
+        if not hasattr(self, 'send'):
+            return
+        ready = bool(self.path and self.path.suffix != '.sent' and self.tech.text()
+                     and re.fullmatch(r'(?:T-)?[0-9]{1,15}', self.ticket.text().strip(), re.I))
+        self.send.setEnabled(ready and self.worker is None)
+
+    def _remove(self):
+        if not self.record or self.worker:
+            return
+        if QMessageBox.question(self, 'Remove encrypted copy?',
+                'Permanently remove this report from the USB? This cannot be undone. '
+                'Any note in RepairDesk will be unchanged.', QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No) == QMessageBox.Yes:
+            try:
+                self.path.unlink()
+            except OSError:
+                QMessageBox.warning(self, 'Saved Reports', 'Could not remove the report.')
+            self._list()
+
+    def _send(self):
+        import hub_registration as hub
+        from workers import UploadWorker
+        if self.worker or not self.send.isEnabled():
+            return
+        number = self.ticket.text().strip().upper().removeprefix('T-')
+        try:
+            if self.path.suffix == '.review':
+                if QMessageBox.question(self, 'Verify previous delivery',
+                        'Have you checked the original ticket and confirmed the note is absent? '
+                        'Only continue if you are certain.', QMessageBox.Yes | QMessageBox.No,
+                        QMessageBox.No) != QMessageBox.Yes:
+                    return
+            self.api = hub.DeferredTicket(self.path, self.tech.technician_id(), self.tech.text(),
+                                          self.password, self.record, checked=self.path.suffix == '.review')
+            note = deferred_note(self.record, self.tech.text())
+        except (ValueError, OSError, hub.RegistrationError, hub.SavedReportError):
+            self.message.setText('Check the USB registration and reopen Saved Reports.')
+            return
+        self.worker = UploadWorker(self.api, number, note, parent=self)
+        self.worker.confirm_customer.connect(self._confirm)
+        self.worker.finished.connect(self._done)
+        self._busy(True)
+        self.message.setText('Checking current technician and ticket with Staff Hub…')
+        self.worker.start()
+
+    def _busy(self, busy):
+        for widget in (self.files, self.unlock, self.remove, self.ticket, self.tech, self.close_button):
+            widget.setEnabled(not busy)
+        self._refresh()
+
+    def _confirm(self, ticket):
+        if not self.worker:
+            return
+        message = (f"Upload scan from {self.record['time']} by {self.record['technician']}?\n\n"
+                   f"Ticket T-{ticket['ticket_number']}   ·   {ticket['customer_name']}\n"
+                   f"Device: {ticket.get('device', '')}\nUploading as: {self.tech.text()}")
+        box = _make_msgbox(self, 'Confirm saved report upload', message,
+                           QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        box.setTextFormat(Qt.PlainText)
+        agreed = box.exec() == QMessageBox.Yes.value
+        if self.worker:
+            self.worker.set_confirmed(agreed)
+
+    def _done(self, success, message):
+        worker, self.worker = self.worker, None
+        worker.wait()
+        worker.deleteLater()
+        self.api.password = self.api.record = None
+        self._busy(False)
+        self._list()
+        if success:
+            self.message.setText('Upload verified.' if self.api.path.suffix == '.sent' else
+                                 'Upload verified, but USB status could not be saved. Do not resubmit.')
+        elif message == 'Upload cancelled by tech':
+            self.message.setText('Upload cancelled. Your encrypted report is still saved.')
+        elif self.api.path.suffix == '.review':
+            self.message.setText('Delivery unconfirmed. Check the ticket before retrying.')
+        else:
+            self.message.setText('No upload confirmed. Check your connection, technician and ticket.')
+
+    def reject(self):
+        if self.worker is None:
+            super().reject()
+
+    def closeEvent(self, event):
+        if self.worker:
+            event.ignore()
+        else:
+            super().closeEvent(event)

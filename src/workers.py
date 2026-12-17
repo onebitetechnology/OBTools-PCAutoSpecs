@@ -118,6 +118,10 @@ class SpecCollectorWorker(QThread):
                         if dm_errors:
                             specs['DeviceManagerErrors'] = dm_errors
 
+                        if 'network' not in self.skip_categories and adv_health.get('wifi'):
+                            from system_specs import wifi_diagnosis
+                            adv_health['wifi'] = wifi_diagnosis(adv_health['wifi'],
+                                    specs.get('_wifi_devices'), dm_errors or [])
                         self.log_message.emit("  Advanced health checks complete\n")
                     except _ScanCancelled:
                         raise
@@ -153,6 +157,7 @@ class UploadWorker(QThread):
         self.note_html = note_html
         self._confirmed = True if skip_confirmation else None
         self.confirmed_ticket = confirmed_ticket
+        self.submission_started = False
 
     def set_confirmed(self, confirmed):
         """Called from GUI thread after customer confirmation dialog."""
@@ -187,6 +192,7 @@ class UploadWorker(QThread):
                 return
 
             self.progress.emit("Uploading to RepairDesk...", "")
+            self.submission_started = True
             result = self.api.add_diagnostic_note(resolved_id, self.note_html)
 
             if result.get('success'):

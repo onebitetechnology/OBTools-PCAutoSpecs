@@ -6,7 +6,7 @@ on:
     branches:
       - main
       - codex/beta-55-test-build
-      - codex/beta-63-gpu
+      - codex/beta-64-offline
     tags:
       - "v*"
 
@@ -55,15 +55,15 @@ jobs:
           }
           Compress-Archive -Path "dist\PCAutoSpec\*" -DestinationPath "release\PCAutoSpec-portable.zip"
 
-      - name: Build beta.63 USB update
-        if: github.ref_name == 'v2.2.45-beta.63' || github.ref_name == 'codex/beta-63-gpu'
+      - name: Build beta.64 USB update
+        if: github.ref_name == 'v2.2.45-beta.64' || github.ref_name == 'codex/beta-64-offline'
         run: python scripts/build_usb_update.py
 
       - name: Publish GitHub Release assets
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          body_path: beta63.md
+          body_path: beta64.md
           fail_on_unmatched_files: true
           prerelease: ${{ contains(github.ref_name, '-beta') || contains(github.ref_name, '-rc') }}
           files: |

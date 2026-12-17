@@ -174,6 +174,10 @@ class MainWindow(QMainWindow):
         self._device_type = "Auto"
         self._system_specs = {}
         self._completed_scan_at = None
+        self._save_password = None
+        self._saved_scan = None
+        self._delivery_uncertain = False
+        self._offline_scan = False
         self._gpu_worker = None
         from pawnio_session import PawnSession
         self._pawn_session = PawnSession()
@@ -198,6 +202,11 @@ class MainWindow(QMainWindow):
         self._specs_ready = False
         self._startup_update_check_worker = None
         self._startup_update_download_worker = None
+        self._setup_window = None
+        self._update_retry = QTimer(self)
+        self._update_retry.setSingleShot(True)
+        self._update_retry.timeout.connect(self._start_startup_update_check)
+        self._update_retries = iter((15000, 60000))
         self._startup_update_info = None
         self._startup_update_prompt_shown = False
         self._startup_dialog_open = False
@@ -268,6 +277,18 @@ class MainWindow(QMainWindow):
 
         h_layout.addStretch()
 
+        self._hub_status = QLabel()
+        self._hub_status.setStyleSheet(f"color: {COLORS['warning']};")
+        h_layout.addWidget(self._hub_status)
+        self._save_btn = QPushButton("Save Report")
+        self._save_btn.setToolTip("Save an encrypted copy beside PCAutoSpec for upload on another PC.")
+        self._save_btn.clicked.connect(lambda: self._save_current())
+        self._save_btn.setEnabled(False)
+        self._saved_btn = QPushButton("Saved Reports")
+        self._saved_btn.clicked.connect(self._browse_saved)
+        for action in (self._save_btn, self._saved_btn):
+            action.setObjectName("secondary")
+            h_layout.addWidget(action)
         settings_btn = QPushButton("\u2699  Settings")
         settings_btn.setObjectName("secondary")
         settings_btn.setFixedHeight(40)
@@ -375,9 +396,12 @@ class MainWindow(QMainWindow):
             self._inventory_timer.start(200)
             if not hub_registration.cached_label():
                 hub_registration.request_missing_label(self.registration_name_ready.emit)
+            try:
+                self._ensure_wifi()
+            except Exception as exc:
+                logging.warning("Startup Wi-Fi setup unavailable (%s)", type(exc).__name__)
             if updates_enabled():
                 self._start_startup_update_check()
-            self._ensure_wifi()
             self._show_startup_dialog()
 
         except Exception as e:
@@ -719,8 +743,12 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Job Setup", "Could not open Job Setup. Retry from the main window.")
             return
         try:
+            self._setup_window = dlg
+            dlg.update_action.clicked.connect(self._setup_update_clicked)
+            self._show_setup_update()
             result = dlg.exec()
         finally:
+            self._setup_window = None
             self._startup_dialog_open = False
             dlg.deleteLater()
 
@@ -744,6 +772,9 @@ class MainWindow(QMainWindow):
             else:
                 self._status_bar.showMessage("Unable to verify the scan or ticket. Reopen Job Setup.")
             return
+        self._save_password = dlg.save_password
+        dlg.save_password = None
+        self._offline_scan = dlg._tech_mode == 'hub' and dlg._name_input.local_only
         self._vram_requested = dlg.vram_requested
         self._job_skip_cats   = dlg.skip_categories
         self._job_quick_upload = dlg.quick_upload_requested
@@ -842,6 +873,9 @@ class MainWindow(QMainWindow):
 
     def _end_scan(self):
         self._scan_in_progress = False
+        self._saved_btn.setEnabled(True)
+        if self._cancelling or not self._specs_ready:
+            self._save_password = None
         QApplication.instance().removeEventFilter(self)
         self._cancel_hint.hide()
         if self._cancel_prompt is not None:
@@ -864,6 +898,10 @@ class MainWindow(QMainWindow):
         if getattr(self, '_scan_id', None):
             self._gpu_acknowledged = False
             self._set_gpu_reminder("")
+        self._saved_scan = None
+        self._delivery_uncertain = False
+        self._save_btn.setEnabled(False)
+        self._saved_btn.setEnabled(False)
         self._scan_id = str(uuid4())
         self._uploaded_ticket = None
         self._info_panel.set_job_button_enabled(False)
@@ -1061,6 +1099,8 @@ class MainWindow(QMainWindow):
         self._end_scan()
         if not self._job_quick_upload and self._system_specs:
             self._completed_scan_at = datetime.now().strftime("%H:%M:%S")
+            self._scan_time = datetime.now().astimezone().isoformat(timespec='seconds')
+            self._save_btn.setEnabled(True)
         self._info_panel.set_job_button_enabled(True)
         self._info_panel.set_button_enabled(True)
 
@@ -1086,6 +1126,11 @@ class MainWindow(QMainWindow):
                 "  Scan complete — review results and upload when ready\n",
                 'info'
             )
+            if self._save_password:
+                password, self._save_password = self._save_password, None
+                self._save_current(password)
+            elif self._offline_scan:
+                self._status_bar.showMessage("Offline scan complete — Save Report before moving the USB")
             if issues or ReportFormatter()._get_storage_warnings_list(specs_with_context):
                 QTimer.singleShot(
                     200,
@@ -1323,7 +1368,43 @@ class MainWindow(QMainWindow):
             self._status_bar.showMessage("Automatic upload unavailable — review the scan to retry")
             self._log_panel.append("  Automatic upload could not start. Review the report.\n", 'error')
 
+    def _browse_saved(self):
+        from dialogs import SavedReportsDialog
+        if self._upload_active or self._scan_in_progress:
+            return
+        dlg = SavedReportsDialog(self)
+        dlg.exec()
+        dlg.deleteLater()
+
+    def _save_current(self, password=None):
+        from dialogs import report_passphrase
+        if (not self._completed_scan_at or self._scan_in_progress or self._upload_active
+                or self._uploaded_ticket or self._saved_scan == self._scan_id):
+            return
+        password = password or report_passphrase(self, creating=True)
+        if not password:
+            return
+        try:
+            context = self._build_specs_with_context()
+            context['_job_tech_name'] = ''
+            note = ReportFormatter().format_diagnostic_note(context, upload_mode=UPLOAD_SCOPE_FULL)
+            path = hub_registration.save_report(self._scan_id, password, note, self._job_tech_name,
+                    self._job_ticket_id, self._job_tech_notes, self._delivery_uncertain, self._scan_time)
+        except Exception as exc:
+            logging.warning("Report save failed (%s)", type(exc).__name__)
+            QMessageBox.warning(self, "Report not saved",
+                                "Keep the app open. Check the drive, available space and passphrase, then try again.")
+            return
+        self._saved_scan = self._scan_id
+        self._save_btn.setEnabled(False)
+        self._status_bar.showMessage(f"Encrypted report saved in {path.parent} · Open Saved Reports to upload")
+        self._log_panel.append("  Encrypted report saved. Use Saved Reports on this drive to upload.\n", 'success')
+
     def _begin_upload(self, ticket_id, note_html, already_confirmed=False):
+        if self._saved_scan and self._saved_scan == self._scan_id:
+            self._status_bar.showMessage("This scan was saved. Upload it through Saved Reports.")
+            self._browse_saved()
+            return
         if self._upload_active:
             return
         if self._uploaded_ticket == ticket_id:
@@ -1332,6 +1413,8 @@ class MainWindow(QMainWindow):
         confirmed = self._job_ticket_info if already_confirmed else None
         self._api = ticket_api(self._job_tech_name, self._scan_id, bool((confirmed or {}).get('target')))
         self._upload_active = True
+        self._save_btn.setEnabled(False)
+        self._saved_btn.setEnabled(False)
         self._info_panel.set_job_button_enabled(False)
 
         self._current_ticket_id = ticket_id
@@ -1492,6 +1575,10 @@ class MainWindow(QMainWindow):
 
     def _on_upload_finished(self, success, message):
         self._upload_active = False
+        self._saved_btn.setEnabled(True)
+        self._save_btn.setEnabled(bool(not success and self._completed_scan_at))
+        if not success and getattr(self._upload_worker, 'submission_started', False):
+            self._delivery_uncertain = True
         self._info_panel.set_job_button_enabled(True)
         self._info_panel.set_button_enabled(True)
         if success:
@@ -1553,9 +1640,48 @@ class MainWindow(QMainWindow):
 
     # ── Settings ──────────────────────────────────────────────────
 
+    def _show_setup_update(self):
+        if self._setup_window is None:
+            return
+        button = self._setup_window.update_action
+        info = self._startup_update_info or {}
+        version = info.get('latest_version') or ''
+        busy = self._startup_update_download_worker is not None
+        if busy:
+            label = f"Downloading {version}…"
+        elif info.get('downloaded') and (info.get('package_path') or info.get('installer_path')):
+            label = f"Update ready · Install {version}…"
+        elif info.get('available') and info.get('download_url'):
+            label = f"Update available · Download {version}"
+        else:
+            button.hide()
+            return
+        button.setText(label)
+        button.setEnabled(not busy)
+        button.show()
+
+    def _setup_update_clicked(self):
+        if (self._setup_window is None or self._scan_in_progress or self._upload_active
+                or self._startup_update_download_worker is not None):
+            return
+        info = self._startup_update_info or {}
+        if info.get('downloaded'):
+            self._startup_update_prompt_shown = True
+            self._prompt_install_ready_update(from_setup=True)
+        elif info.get('available') and info.get('download_url'):
+            self._download_startup_update()
+            self._show_setup_update()
+
+    def _schedule_update_retry(self):
+        if not updates_enabled() or self._update_retry.isActive():
+            return
+        delay = next(self._update_retries, None)
+        if delay is not None:
+            self._update_retry.start(delay)
+
     def _start_startup_update_check(self):
         """Silently check GitHub Releases and prompt later if an update exists."""
-        if self._startup_update_check_worker is not None:
+        if self._startup_update_check_worker is not None or not updates_enabled():
             return
 
         self._startup_update_check_worker = UpdateCheckWorker(
@@ -1571,6 +1697,11 @@ class MainWindow(QMainWindow):
     def _on_startup_update_check_finished(self, info):
         self._startup_update_check_worker = None
         self._startup_update_info = dict(info or {})
+        if self._startup_update_info.get('check_failed'):
+            self._schedule_update_retry()
+            return
+        self._update_retry.stop()
+        self._show_setup_update()
         if self._startup_update_info.get('available') or self._startup_update_info.get('downloaded'):
             latest = self._startup_update_info.get('latest_version') or 'Unknown'
             logging.info(f"Startup update check found version {latest}")
@@ -1579,6 +1710,7 @@ class MainWindow(QMainWindow):
     def _on_startup_update_check_error(self, message):
         self._startup_update_check_worker = None
         logging.debug(f"Startup update check failed: {message}")
+        self._schedule_update_retry()
 
     def _maybe_prompt_for_update(self):
         """Prompt only when an update exists and the app is idle enough to interrupt."""
@@ -1588,8 +1720,7 @@ class MainWindow(QMainWindow):
             return
         if not (self._startup_update_info.get('available') or self._startup_update_info.get('downloaded')):
             return
-        if self._startup_dialog_open:
-            QTimer.singleShot(1500, self._maybe_prompt_for_update)
+        if self._startup_dialog_open or self._startup_update_download_worker is not None:
             return
         if self._scan_in_progress or self._upload_active:
             QTimer.singleShot(1500, self._maybe_prompt_for_update)
@@ -1663,15 +1794,22 @@ class MainWindow(QMainWindow):
         self._log_panel.append(
             f"  {self._startup_update_info['message']}\n",
             'success')
-        self._prompt_install_ready_update()
+        if self._setup_window is not None:
+            self._show_setup_update()
+        else:
+            self._startup_update_prompt_shown = True
+            self._prompt_install_ready_update()
 
     def _on_startup_update_download_error(self, message):
         self._startup_update_download_worker = None
+        self._show_setup_update()
+        if self._setup_window is not None:
+            self._setup_window.update_action.setText("Update download failed · Retry")
         self._status_bar.showMessage("Update download failed")
         self._log_panel.append(f"  Update download failed: {message}\n", 'error')
 
-    def _prompt_install_ready_update(self):
-        if self._scan_in_progress or self._upload_active or self._startup_dialog_open:
+    def _prompt_install_ready_update(self, *, from_setup=False):
+        if self._scan_in_progress or self._upload_active or (self._startup_dialog_open and not from_setup):
             QTimer.singleShot(1500, self._prompt_install_ready_update)
             return
         package_path = self._startup_update_info.get('package_path') if self._startup_update_info else None
@@ -1699,7 +1837,7 @@ class MainWindow(QMainWindow):
                 "Install it now?"
             )
         box = _make_msgbox(
-            self,
+            self._setup_window if from_setup else self,
             "Install Update",
             message,
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
@@ -1954,6 +2092,30 @@ def _apply_windows_icons(window, user32):
             logging.info("Windows confirmed PCAutoSpec window icon at %s px", size)
 
 
+def _verify_startup_drive():
+    from dialogs import _registration_code, _registration_message
+    try:
+        hub_registration.prepare_registration()
+        return True
+    except hub_registration.DriveMismatch as exc:
+        _registration_message(None, str(exc))
+    except hub_registration.RegistrationError as exc:
+        _registration_message(None, str(exc))
+        return False
+    while True:
+        code = _registration_code(None)
+        if code is None:
+            return False
+        try:
+            label = hub_registration.register(code)
+            hub_registration.prepare_registration()
+        except hub_registration.RegistrationError as exc:
+            _registration_message(None, str(exc))
+            continue
+        _registration_message(None, "Registration active. " + label)
+        return True
+
+
 def _run_application(app_start, log_file):
 
     # Session header
@@ -1998,6 +2160,10 @@ def _run_application(app_start, log_file):
             "PC AutoSpec is already open on this machine.\n\n"
             "Close the existing window before starting another copy."
         )
+        sys.exit(0)
+
+    # Never display a copied USB name or start a Hub worker before this gate.
+    if not _verify_startup_drive():
         sys.exit(0)
 
     # First use — require initial setup before loading the main window

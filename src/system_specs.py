@@ -1077,6 +1077,8 @@ def _get_windows_specs(log_callback=None, progress_callback=None, spec_callback=
     log_message("Detecting Network...")
     specs['Network'] = _get_network_info(com_wmi)
     specs['_ethernet_connected'] = _has_connected_ethernet(com_wmi)
+    if 'network' not in skip:
+        specs['_wifi_devices'] = _wifi_device_evidence(com_wmi)
     if specs['Network']:
         adapter_count = specs['Network'].count('\n') + 1 if specs['Network'] else 0
         log_message(f" {adapter_count} adapter(s)\n")
@@ -6877,3 +6879,59 @@ def _get_linux_specs(progress_callback=None, log_callback=None):
     specs['ActivePowerPlan'] = None
 
     return specs
+
+
+def _wifi_device_evidence(com_wmi):
+    """Local adapter status is independent of internet access and Staff Hub."""
+    if not com_wmi:
+        return None
+    try:
+        items = com_wmi.ExecQuery('SELECT Name, NetConnectionID, ConfigManagerErrorCode, '
+                                  'NetEnabled, PhysicalAdapter FROM Win32_NetworkAdapter')
+        adapters = []
+        for item in items:
+            name = str(item.Properties_('Name').Value or '')
+            alias = str(item.Properties_('NetConnectionID').Value or '')
+            if not item.Properties_('PhysicalAdapter').Value or re.search(
+                    r'virtual|bluetooth|wi-fi direct|wwan|mobile broadband', name, re.I):
+                continue
+            if _wifi_name(name) or _wifi_name(alias):
+                adapters.append((item.Properties_('ConfigManagerErrorCode').Value,
+                                 item.Properties_('NetEnabled').Value))
+        return adapters
+    except Exception:
+        return None
+
+
+def _wifi_name(value):
+    return bool(re.search(r'\b(?:wi[- ]?fi|wlan|wireless(?:[- ](?:ac|n|g))?|802\.11\w*)\b',
+                          str(value or ''), re.I))
+
+
+def wifi_diagnosis(reading, adapters, errors):
+    """Only diagnose a Wi-Fi driver problem when the device is identifiable."""
+    status = reading.get('status')
+    if status in ('ok', 'skipped', 'permission_required') or not status:
+        return reading
+    errors = [d for d in (errors or []) if isinstance(d, dict)]
+    codes = [d['error_code'] for d in errors if d.get('error_code') and
+             not re.search('bluetooth|virtual|wi-fi direct|wwan', str(d.get('name')), re.I) and
+             (_wifi_name(d.get('name')) or _wifi_name(d.get('description')))]
+    codes.extend(code for code, _ in adapters or [] if code)
+    if adapters and any(not code and enabled for code, enabled in adapters):
+        if status == 'disconnected':
+            return reading
+        return dict(status='interface_unavailable', detail='Adapter detected. Windows WLAN status unavailable')
+    if 28 in codes:
+        return dict(status='driver_missing', detail='Wireless adapter driver missing (Code 28)')
+    if 22 in codes or 29 in codes or (adapters and all(enabled is False for _, enabled in adapters) and not codes):
+        return dict(status='disabled', detail='Wireless adapter disabled')
+    if codes:
+        return dict(status='device_error', detail=f'Wireless adapter error (Code {codes[0]})')
+    if status == 'no_adapter':
+        if any('network controller' in str(d.get('name', '')).lower() and d.get('error_code') == 28
+               for d in errors):
+            return dict(status='unidentified', detail='No Wi-Fi interface. Unidentified network controller needs a driver')
+        if adapters is None or adapters:
+            return dict(status='interface_unavailable', detail='No Wi-Fi interface reported. Hardware presence unconfirmed')
+    return reading

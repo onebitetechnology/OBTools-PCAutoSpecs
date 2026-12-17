@@ -236,6 +236,8 @@ def test_dismiss_setup_preserves_existing_ticket(gui, monkeypatch):
     parent = QWidget()
     parent._job_ticket_id = '101'
     parent._maybe_prompt_for_update = Mock()
+    parent._setup_update_clicked = Mock()
+    parent._show_setup_update = Mock()
     parent._start_spec_collection = Mock()
     monkeypatch.setattr(StartupDialog, 'exec', lambda self: StartupDialog.DialogCode.Rejected)
     MainWindow._show_startup_dialog(parent)
@@ -719,7 +721,8 @@ def test_escape_during_stress_waits_for_shutdown_then_allows_restart(scan_window
 def test_registration_title_cache_and_replacement(gui, monkeypatch):
     import json
     token = 'a' * 43
-    hub.device_file().write_text(json.dumps(dict(credential=token)))
+    monkeypatch.setattr(hub, '_drive_id', lambda: 'drive')
+    hub.device_file().write_text(json.dumps(dict(credential=token, drive_v1='drive')))
     monkeypatch.setattr(MainWindow, '_deferred_startup', lambda self: None)
     window = MainWindow()
     monkeypatch.setattr(hub, '_post', lambda **kw: {'label':'USB-01'})
@@ -732,7 +735,7 @@ def test_registration_title_cache_and_replacement(gui, monkeypatch):
     assert window.windowTitle() == window._title_label.text() == expected
     assert MainWindow().windowTitle() == expected
     assert token not in hub._label_path().read_text()
-    hub.device_file().write_text(json.dumps(dict(credential='b'*43)))
+    hub.device_file().write_text(json.dumps(dict(credential='b'*43, drive_v1='drive')))
     window._accept_registration_name(hub._identity(token), 'USB-01')
     assert not hub.cached_label() and 'USB-01' not in MainWindow().windowTitle()
 
@@ -1109,3 +1112,88 @@ def test_low_core_load_visible_with_independent_vram_pass(gui):
     assert rows['GPU stress test:'] == 'Low load'
     assert rows['Peak GPU load:'] == '98%' and rows['Average GPU load:'] == '26%'
     assert rows['VRAM test:'] == 'Passed'
+
+
+def test_startup_update_runs_after_wifi(monkeypatch):
+    order = []
+    window = Mock()
+    window._ensure_wifi.side_effect = lambda: order.append('wifi')
+    window._start_startup_update_check.side_effect = lambda: order.append('check')
+    window._show_startup_dialog.side_effect = lambda: order.append('setup')
+    monkeypatch.setattr(StartupInventory, 'start', lambda self: None)
+    monkeypatch.setattr('AutoSpecUploaderGUI.updates_enabled', lambda: True)
+    MainWindow._deferred_startup(window)
+    assert order == ['wifi', 'check', 'setup']
+
+
+def test_startup_retry_limit_and_recovery(scan_window, monkeypatch):
+    window = scan_window
+    monkeypatch.setattr('AutoSpecUploaderGUI.updates_enabled', lambda: True)
+    worker = Mock()
+    monkeypatch.setattr('AutoSpecUploaderGUI.UpdateCheckWorker', worker)
+    window._on_startup_update_check_finished({'check_failed': True})
+    assert window._update_retry.isActive() and window._update_retry.interval() == 15000
+    window._update_retry.stop()
+    window._update_retry.timeout.emit()
+    worker.return_value.start.assert_called_once()
+    window._on_startup_update_check_error('timeout')
+    assert window._update_retry.isActive() and window._update_retry.interval() == 60000
+    window._update_retry.stop()
+    window._on_startup_update_check_error('offline')
+    assert not window._update_retry.isActive()
+
+
+def test_setup_update_download_and_install_later(scan_window, monkeypatch):
+    w = scan_window
+    download = Mock()
+    monkeypatch.setattr('AutoSpecUploaderGUI.UpdateDownloadWorker', download)
+    box = Mock()
+    from PySide6.QtWidgets import QMessageBox
+    box.return_value.exec.return_value = QMessageBox.No.value
+    monkeypatch.setattr('AutoSpecUploaderGUI._make_msgbox', box)
+    def interaction(dlg):
+        assert dlg.update_action.isHidden()
+        w._on_startup_update_check_finished(dict(available=True, latest_version='next', download_url='url'))
+        assert not dlg.update_action.isHidden() and 'next' in dlg.update_action.text()
+        box.assert_not_called()
+        dlg._ticket_input.setText('123')
+        dlg.update_action.click()
+        assert not dlg.update_action.isEnabled()
+        download.return_value.start.assert_called_once()
+        w._on_startup_update_download_error('network')
+        assert dlg.update_action.isEnabled() and 'Retry' in dlg.update_action.text()
+        dlg.update_action.click()
+        w._on_startup_update_download_finished(dict(package_path='package', package_kind='portable'))
+        assert 'Install' in dlg.update_action.text()
+        box.assert_not_called()
+        w._scan_in_progress = True
+        dlg.update_action.click()
+        box.assert_not_called()
+        w._scan_in_progress = False
+        dlg.update_action.click()
+        box.assert_called_once()
+        assert dlg._ticket_input.text() == '123'
+        return StartupDialog.DialogCode.Rejected
+    monkeypatch.setattr(StartupDialog, 'exec', interaction)
+    w._show_startup_dialog()
+    box.assert_called_once()
+    assert w._setup_window is None
+
+
+def test_copied_drive_startup_requires_fresh_registration(gui, monkeypatch):
+    from AutoSpecUploaderGUI import _verify_startup_drive
+    import json
+    monkeypatch.setattr(hub, '_drive_id', lambda: 'new')
+    hub.device_file().write_text(json.dumps(dict(credential='a'*43, drive_v1='old')))
+    prompt = Mock(side_effect=[None, '-'.join(['abcd'] * 8)])
+    monkeypatch.setattr('dialogs._registration_code', prompt)
+    monkeypatch.setattr('dialogs._registration_message', Mock())
+    enroll = Mock(return_value={'credential':'b'*43, 'label':'USB-03'})
+    monkeypatch.setattr(hub, '_post', enroll)
+    assert not _verify_startup_drive()
+    enroll.assert_not_called()
+    assert _verify_startup_drive()
+    assert _verify_startup_drive()
+    assert prompt.call_count == 2
+    enroll.assert_called_once_with(code='-'.join(['abcd'] * 8))
+    assert hub.cached_label() == 'USB-03'

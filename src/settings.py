@@ -10,7 +10,7 @@ import json
 import logging
 
 APP_NAME = 'PC AutoSpec'
-APP_VERSION = '2.2.45-beta.63'
+APP_VERSION = '2.2.45-beta.64'
 
 # ---------------------------------------------------------------------------
 # Paths — everything lives next to the exe (portable)
