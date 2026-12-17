@@ -83,7 +83,8 @@ def test_child_exits_when_job_closes():
     with subprocess.Popen([sys.executable, '-c', 'import time;time.sleep(15);raise SystemExit(123)']) as proc:
         try:
             win32job.AssignProcessToJobObject(job, int(proc._handle))
-            assert proc.poll() is None            job.Close()
+            assert proc.poll() is None
+            job.Close()
             assert proc.wait(timeout=5) != 123
         finally:
             if proc.poll() is None:
