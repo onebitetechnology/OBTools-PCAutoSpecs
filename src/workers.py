@@ -103,7 +103,9 @@ class SpecCollectorWorker(QThread):
                             stress_finished_callback=lambda: self.stress_test_finished.emit(),
                             stress_cancel_requested_callback=lambda: self._cancel_stress_test or self._stop_scan.is_set(),
                             scan_cancelled=self._stop_scan.is_set,
-                            skip_categories=self.skip_categories,
+                            # The monitored, opt-in worker owns GPU load. Keep the
+                            # legacy PyOpenCL installer out of packaged scans.
+                            skip_categories=self.skip_categories | {'gpu'},
                         )
                         self._checkpoint()
                         specs['AdvancedHealth'] = adv_health
@@ -421,7 +423,8 @@ def _vram_job():
     return job
 
 
-def _watch_vram(proc, run, stop, notify, sensor):
+def _watch_vram(proc, run, stop, notify, sensor, record=None):
+    from subprocess import TimeoutExpired
     from queue import Queue, Empty
     from threading import Thread
     lines = Queue()
@@ -451,11 +454,33 @@ def _watch_vram(proc, run, stop, notify, sensor):
         except Empty:
             continue
         if line is None:
-            return run.result('Incomplete', 'Tester exited early. Check Vulkan support and logs.')
+            try:
+                code = proc.wait(timeout=2)
+            except TimeoutExpired:
+                return run.result('Incomplete', 'Tester stopped sending output')
+            logging.warning('VRAM tester exited before verdict, exit code %s', code)
+            return dict(run.result('Incomplete', f'Tester exited early (code {code}). Check Vulkan logs.'),
+                        exit_code=code)
+        if record:
+            record(line.rstrip()[:2048])
         verdict = run.line(line)
         if verdict:
             return verdict
     return run.result('Stopped', 'Stopped by technician')
+
+
+def _vram_retry_limit(model):
+    """Reserve at least 1 GiB and use at most 75% of measured free VRAM."""
+    from diagnostics.advanced_health import _run_nvidia_smi_query
+    rows = _run_nvidia_smi_query('name,memory.free', timeout=2) or []
+    if len(rows) != 1:
+        return None
+    name, _, free = rows[0].rpartition(',')
+    if _gpu_key(name) != _gpu_key(model) or not free.strip().isdigit():
+        return None
+    available = int(free)
+    limit = min(available - 1024, available * 3 // 4)
+    return limit if limit >= 1024 else None
 
 
 class VramWorker(QThread):
@@ -466,6 +491,7 @@ class VramWorker(QThread):
         self.model = model
         self.stop = Event()
         self.outcome = None
+        self.core = None
 
     def run(self):
         import subprocess
@@ -473,43 +499,294 @@ class VramWorker(QThread):
         from uuid import uuid4
         from settings import get_app_dir
         run = VramRun(self.model)
+        trace = None
+
+        def record(message):
+            if trace:
+                print(message, file=trace, flush=True)
+
         try:
             import win32job
             root = Path(get_app_dir()).resolve()
-            self.progress.emit('Checking GPU sensors and verifying memtest_vulkan…')
+            log_dir = root / 'logs' / ('vram-' + uuid4().hex)
+            log_dir.mkdir(parents=True)
+            trace = (log_dir / 'autospec-gpu.log').open('x', encoding='utf-8')
+            record(f'GPU {self.model}')
+            self.progress.emit('Checking GPU sensors…')
             self.outcome = run.sample(_vram_sensor(self.model))
             if self.outcome:
                 return
+            if self.stop.is_set():
+                raise InterruptedError()
+            self.core = _driver_check('OpenCL', self.model, self.stop, self.progress.emit)
+            record(self.core)
+            if self.stop.is_set() or self.core['status'] in ('Stopped', 'Failed'):
+                self.outcome = run.result('Stopped', 'GPU core check stopped or failed')
+                return
+            if self.core['reason'] == 'No matching GPU core temperature':
+                self.outcome = run.result('Stopped', 'GPU temperature reading lost')
+                return
+            run = VramRun(self.model)
+            probe = _driver_check('Vulkan', self.model, self.stop, self.progress.emit)
+            record(probe)
+            if probe['status'] != 'Ready':
+                self.outcome = probe
+                return
+            self.progress.emit('Verifying memtest_vulkan…')
             exe = _vram_binary(root, self.stop)
             if self.stop.is_set():
                 raise InterruptedError()
-            self.outcome = run.sample(_vram_sensor(self.model))
-            if self.outcome:
-                return
-            log_dir = root / 'logs' / ('vram-' + uuid4().hex)
-            log_dir.mkdir(parents=True)
-            job = _vram_job()
-            try:
-                run.started = time.monotonic()
-                # Numeric device 1 selects upstream's noninteractive, single-process
-                # mode. Stop on the standard verdict, before the endless phase.
-                with subprocess.Popen([str(exe), '1'], cwd=log_dir, stdin=subprocess.DEVNULL,
-                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                      creationflags=subprocess.CREATE_NO_WINDOW) as proc:
-                    try:
-                        win32job.AssignProcessToJobObject(job, int(proc._handle))
-                        self.outcome = _watch_vram(proc, run, self.stop, self.progress.emit, _vram_sensor)
-                    finally:
-                        if proc.poll() is None:
-                            proc.kill()
-                        proc.wait(timeout=5)
-            finally:
-                job.Close()
+            command = [str(exe), '1']
+            for attempt in range(2):
+                self.outcome = run.sample(_vram_sensor(self.model))
+                if self.outcome:
+                    return
+                if self.stop.is_set():
+                    raise InterruptedError()
+                record(f'Attempt {attempt + 1}, memory limit in bytes: {command[2] if attempt else "automatic"}')
+                job = _vram_job()
+                try:
+                    run.started = time.monotonic()
+                    # Numeric device 1 selects upstream's noninteractive, single-process
+                    # mode. Stop on the standard verdict, before the endless phase.
+                    with subprocess.Popen(command, cwd=log_dir, stdin=subprocess.DEVNULL,
+                                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                          creationflags=subprocess.CREATE_NO_WINDOW) as proc:
+                        try:
+                            win32job.AssignProcessToJobObject(job, int(proc._handle))
+                            self.outcome = _watch_vram(proc, run, self.stop, self.progress.emit, _vram_sensor, record)
+                            record(self.outcome)
+                        finally:
+                            if proc.poll() is None:
+                                proc.kill()
+                            proc.wait(timeout=5)
+                finally:
+                    job.Close()
+                if attempt:
+                    self.outcome['reason'] += f' (retry limited to {limit} MiB)'
+                    break
+                if self.stop.is_set() or run.matched or self.outcome.get('exit_code') != 68:
+                    break
+                # Upstream v0.5.0 retries SIGNATURE | RUNTIME_ABORT before initialization.
+                limit = _vram_retry_limit(self.model)
+                if not limit:
+                    break
+                command = [str(exe), '1', str(limit * 1024 * 1024)]
+                self.progress.emit(f'VRAM initialization retry with {limit} MiB limit…')
+                logging.info('Retrying VRAM with %s MiB limit', limit)
         except InterruptedError:
             self.outcome = run.result('Stopped', 'Stopped by technician')
         except Exception as exc:
             logging.exception('VRAM test could not complete')
+            record(f'GPU worker exception: {type(exc).__name__} {exc}')
             self.outcome = run.result('Unavailable', str(exc) if isinstance(exc, ValueError)
                                       else 'Check tool download, drivers and application log')
+        finally:
+            if trace:
+                try:
+                    record(self.outcome)
+                finally:
+                    trace.close()
         if self.stop.is_set() and (self.outcome or {}).get('status') != 'Failed':
             self.outcome = run.result('Stopped', 'Stopped by technician')
+
+
+# Run native driver calls outside the GUI process. Both launchers call freeze_support.
+def _system_driver(filename):
+    import ctypes as c
+    # LOAD_LIBRARY_SEARCH_SYSTEM32 keeps DLLs on the USB out of the search.
+    return c.WinDLL(filename, winmode=0x800)
+
+
+def _check_vulkan(model):
+    import ctypes as c
+    from ctypes import c_uint32 as U, c_void_p as P, byref
+    vk = _system_driver("vulkan-1.dll")
+    version = U()
+    if not hasattr(vk, "vkEnumerateInstanceVersion") or vk.vkEnumerateInstanceVersion(byref(version)) or version.value < 0x401000:
+        raise ValueError("Vulkan 1.1 loader required")
+
+    class Application(c.Structure):
+        _fields_ = [('type', U), ('next', P), ('name', P), ('version', U),
+                    ('engine', P), ('engine_version', U), ('api', U)]
+
+    class CreateInfo(c.Structure):
+        _fields_ = [('type', U), ('next', P), ('flags', U), ('app', c.POINTER(Application)),
+                    ('layers', U), ('layer_names', P), ('extensions', U), ('names', P)]
+
+    app = Application(api=0x401000)
+    info = CreateInfo(type=1, app=c.pointer(app))
+    instance = P()
+    result = vk.vkCreateInstance(byref(info), None, byref(instance))
+    if result:
+        raise ValueError(f"Vulkan initialization failed ({result})")
+    try:
+        count = U()
+        if vk.vkEnumeratePhysicalDevices(instance, byref(count), None) or not 0 < count.value <= 128:
+            raise ValueError("No Vulkan devices available")
+        devices = (P * count.value)()
+        if vk.vkEnumeratePhysicalDevices(instance, byref(count), devices):
+            raise ValueError("Vulkan device enumeration failed")
+        discrete = []
+        for device in devices[:count.value]:
+            # VkPhysicalDeviceProperties starts with five uint32s and a 256-byte name.
+            props = (c.c_uint64 * 512)()
+            vk.vkGetPhysicalDeviceProperties.restype = None
+            vk.vkGetPhysicalDeviceProperties(P(device), byref(props))
+            header = (U * 5).from_buffer(props)
+            if header[4] == 2:  # VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
+                name = bytes(props)[20:276].split(b'\0')[0].decode(errors='replace')
+                discrete.append((name, header[0]))
+        if len(discrete) != 1 or _gpu_key(discrete[0][0]) != _gpu_key(model):
+            raise ValueError("Vulkan requires one matching dedicated GPU")
+        if discrete[0][1] < 0x401000:
+            raise ValueError("GPU driver lacks Vulkan 1.1 support")
+    finally:
+        vk.vkDestroyInstance.restype = None
+        vk.vkDestroyInstance(instance, None)
+
+
+_CORE_KERNEL = b"""
+__kernel void exercise(__global uint *out, uint seed) {
+    uint i = get_global_id(0);
+    uint x = i ^ seed;
+    for (uint k = 0; k < 1024; k++) {
+        x = (x ^ (x >> 13)) * 1664525u + 1013904223u;
+    }
+    out[i] = x;
+}
+"""
+
+
+def _core_reference(index, seed):
+    x = index ^ seed
+    for _ in range(1024):
+        x = ((x ^ (x >> 13)) * 1664525 + 1013904223) & 0xffffffff
+    return x
+
+
+def _opencl_load(model):
+    """Short compute check using the OS OpenCL ABI, with sampled readback."""
+    import ctypes as c
+    from ctypes import c_void_p as P, c_uint as U, c_size_t as Size, byref
+    from contextlib import ExitStack
+    cl = _system_driver('OpenCL.dll')
+
+    def check(code, label):
+        if code:
+            raise ValueError(f"OpenCL {label} failed ({code})")
+
+    platforms = (P * 32)()
+    count = U()
+    check(cl.clGetPlatformIDs(len(platforms), platforms, byref(count)), "platform query")
+    matched = []
+    for platform in platforms[:count.value]:
+        devices = (P * 32)()
+        size = U()
+        if cl.clGetDeviceIDs(P(platform), c.c_uint64(4), len(devices), devices, byref(size)):
+            continue
+        for handle in devices[:size.value]:
+            name = c.create_string_buffer(512)
+            if not cl.clGetDeviceInfo(P(handle), 0x102b, Size(len(name)), name, None):
+                if _gpu_key(name.value.decode(errors='replace')) == _gpu_key(model):
+                    matched.append(P(handle))
+    if len(matched) != 1:
+        raise ValueError("No unique matching OpenCL GPU")
+    device = matched[0]
+    with ExitStack() as resources:
+        def create(kind, release, *args):
+            func = getattr(cl, 'clCreate' + kind)
+            func.restype = P
+            err = c.c_int()
+            obj = P(func(*args, byref(err)))
+            check(err.value, kind)
+            if not obj:
+                raise ValueError(f"OpenCL {kind} unavailable")
+            resources.callback(getattr(cl, 'clRelease' + release), obj)
+            return obj
+
+        ctx = create('Context', 'Context', None, 1, byref(device), None, None)
+        queue = create('CommandQueue', 'CommandQueue', ctx, device, c.c_uint64(0))
+        source = c.c_char_p(_CORE_KERNEL)
+        program = create('ProgramWithSource', 'Program', ctx, 1, byref(source), None)
+        check(cl.clBuildProgram(program, 1, byref(device), None, None, None), 'build')
+        kernel = create('Kernel', 'Kernel', program, b'exercise')
+        n = Size(65536)
+        output = (U * n.value)()
+        buf = create('Buffer', 'MemObject', ctx, c.c_uint64(2), Size(c.sizeof(output)), None)
+        check(cl.clSetKernelArg(kernel, 0, Size(c.sizeof(P)), byref(buf)), 'output')
+        start = time.monotonic()
+        batch = 0
+        while time.monotonic() - start < 20:
+            if batch % 16 == 0:
+                from multiprocessing import parent_process
+                parent = parent_process()
+                if parent and not parent.is_alive():
+                    return "Stopped", "Parent exited"
+            seed = U(batch + 1)
+            check(cl.clSetKernelArg(kernel, 1, Size(4), byref(seed)), 'seed')
+            for _ in range(min(8, 1 + int(time.monotonic() - start))):
+                check(cl.clEnqueueNDRangeKernel(queue, kernel, 1, None, byref(n), None,
+                                                0, None, None), 'dispatch')
+            check(cl.clEnqueueReadBuffer(queue, buf, 1, Size(0), Size(c.sizeof(output)),
+                                         output, 0, None, None), 'readback')
+            index = (batch * 7919) % n.value
+            if output[index] != _core_reference(index, seed.value):
+                return "Failed", "GPU compute result mismatch"
+            batch += 1
+        if batch < 2:
+            return "Incomplete", "Too few compute samples"
+        return "Passed", f"20s OpenCL compute check, {batch} samples verified"
+
+
+def _driver_child(pipe, mode, model):
+    try:
+        if mode == 'Vulkan':
+            _check_vulkan(model)
+            result = ('Ready', 'Matching Vulkan 1.1+ GPU')
+        else:
+            result = _opencl_load(model)
+        pipe.send(result)
+    except Exception as exc:
+        reason = str(exc) if isinstance(exc, ValueError) else f"{mode} driver unavailable ({type(exc).__name__})"
+        pipe.send(('Unavailable', reason))
+    finally:
+        pipe.close()
+
+
+def _driver_check(mode, model, stop, notify):
+    import multiprocessing
+    ctx = multiprocessing.get_context('spawn')
+    reader, writer = ctx.Pipe(duplex=False)
+    child = ctx.Process(target=_driver_child, args=(writer, mode, model), daemon=True)
+    run = VramRun(model)
+    try:
+        child.start()
+        writer.close()
+        next_sample = 0
+        while not stop.is_set():
+            now = time.monotonic()
+            if now - run.started > (15 if mode == 'Vulkan' else 45):
+                return run.result('Stopped', f'{mode} driver timed out')
+            if now >= next_sample:
+                notify(f'{mode} GPU check · {int(now - run.started)}s')
+                if mode == 'OpenCL':
+                    halted = run.sample(_vram_sensor(model))
+                    if halted:
+                        return halted
+                next_sample = time.monotonic() + 1
+            if reader.poll(.15):
+                status, reason = reader.recv()
+                return run.result(status, reason)
+        return run.result('Stopped', 'Stopped by technician')
+    except (EOFError, OSError, RuntimeError) as exc:
+        logging.warning('%s child failed: %s, exit %s', mode, exc, child.exitcode)
+        return run.result('Unavailable', f'{mode} check could not complete')
+    finally:
+        writer.close()
+        reader.close()
+        if child.pid:
+            if child.is_alive():
+                child.terminate()
+            child.join(3)
+            child.close()

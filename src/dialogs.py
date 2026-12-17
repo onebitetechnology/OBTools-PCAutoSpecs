@@ -491,7 +491,7 @@ class _GpuReminderButton(QPushButton):
             self._sync(owner._gpu_reminder)
 
     def _sync(self, names):
-        self.setToolTip(f"{names} — Optional VRAM test in Job Setup. Check GPU core stability separately. Acknowledging only hides the reminder.")
+        self.setToolTip(f"{names} — Select GPU + VRAM in Job Setup for a short compute and memory check. Acknowledging only hides the reminder.")
         self.setVisible(bool(names))
 
 
@@ -711,9 +711,9 @@ class StartupDialog(QDialog):
         """)
         options_row.addWidget(self._more)
         self.vram_requested = False
-        self._vram = QCheckBox("VRAM test (5 min)")
+        self._vram = QCheckBox("GPU + VRAM (~6 min)")
         self._vram.setVisible(not completed)
-        self._vram.setToolTip("Loads one dedicated GPU after other checks. Monitor cooling. "
+        self._vram.setToolTip("Runs a 20s OpenCL check and 5 min memory test on one dedicated GPU. Monitor cooling. "
                               "Stops at 85°C core. Downloads verified memtest_vulkan on first use.")
         options_row.addWidget(self._vram)
         options_row.addStretch()
@@ -852,8 +852,7 @@ class StartupDialog(QDialog):
         self._scan_only = QPushButton("Scan Only")
         self._scan_only.setToolTip("Run the selected tests and review results before any upload.")
         self._scan_only.clicked.connect(lambda: self._on_start(upload=False))
-        self._start_btn = QPushButton("Scan && Upload")
-        self._start_btn.setToolTip("Confirm the ticket, run the selected tests and upload automatically.")
+        self._start_btn = QPushButton()
         self._start_btn.clicked.connect(lambda: self._on_start(upload=True))
         for button in (self._scan_only, self._start_btn):
             _style_scan_action(button)
@@ -890,9 +889,6 @@ class StartupDialog(QDialog):
             self._device_choice.setCurrentText(self.parent()._device_type)
         for widget in (self._scan_only, self._scan_options, self._tests, self._vram):
             widget.setVisible(rescan)
-        self._start_btn.setText("Scan && Upload" if rescan else "Upload Existing Results")
-        self._start_btn.setToolTip("Run the selected tests and upload to the confirmed ticket."
-                                   if rescan else "Upload the completed scan without repeating tests.")
         self._refresh_start_button()
         if self._more.isChecked():
             self._more.setChecked(False)
@@ -1133,7 +1129,19 @@ class StartupDialog(QDialog):
         self._start_btn.setEnabled(can_upload)
         self._overview.setEnabled(not self.reuse_results and can_upload)
         self._scan_only.setDefault(not self.reuse_results and not ticket and ready and device_ready)
-        self._start_btn.setDefault(can_upload)
+        # Enter can confirm the ticket, but the scan mode needs an explicit choice.
+        if self.reuse_results:
+            action = "Upload Existing Results"
+            hint = "Upload the completed scan without repeating tests."
+        elif ticket and not self.ticket_info:
+            action = "Confirm Ticket"
+            hint = "Check the ticket, then choose Scan Only or Scan & Upload."
+        else:
+            action = "Scan && Upload"
+            hint = "Run the selected tests and upload to the confirmed ticket."
+        self._start_btn.setText(action)
+        self._start_btn.setToolTip(hint)
+        self._start_btn.setDefault(can_upload and not self.ticket_info)
         count = sum(check.isChecked() and check.isEnabled() for check in self._category_checks.values())
         summary = "Notes and tests"
         if self._more.isChecked() or count != len(self._category_checks):
@@ -1158,12 +1166,16 @@ class StartupDialog(QDialog):
                 self._ticket_status.show()
                 self._ticket_input.setFocus()
                 return
-            self._on_confirm_ticket()
+            if not self.ticket_info:
+                self._on_confirm_ticket()
+                if not self.ticket_info:
+                    self._ticket_input.setFocus()
+                    return
+                if not overview and not self.reuse_results:
+                    self._ticket_input.setFocus()
+                    return
             if not self._tech_ready(upload=True):
                 self._tech_field.setFocus()
-                return
-            if not self.ticket_info:
-                self._ticket_input.setFocus()
                 return
         self.upload_scope = UPLOAD_SCOPE_OVERVIEW if overview else UPLOAD_SCOPE_FULL
         self.auto_upload = upload and not overview

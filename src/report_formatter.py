@@ -596,6 +596,8 @@ class ReportFormatter:
     def _get_critical_issues_list(self, specs) -> list:
         """Return just the list of critical issue strings — used by the scan summary popup."""
         issues = []
+        if specs.get('GPUCoreTest', {}).get('status') == 'Failed':
+            issues.append("GPU compute check failed — result mismatch")
         if specs.get('VRAMTest', {}).get('status') == 'Failed':
             issues.append("VRAM test failed — memory errors detected")
         skip_cats = specs.get('_job_skip_cats', set())
@@ -771,6 +773,8 @@ class ReportFormatter:
         """Detect and format critical issues - FIRST priority section using unified assessments"""
         lines = []
         issues = []
+        if specs.get('GPUCoreTest', {}).get('status') == 'Failed':
+            issues.append("GPU compute check failed — result mismatch")
         if specs.get('VRAMTest', {}).get('status') == 'Failed':
             issues.append("VRAM test failed — memory errors detected")
         skip_cats = specs.get('_job_skip_cats', set())
@@ -994,13 +998,15 @@ class ReportFormatter:
     def _format_gpu_section(self, specs):
         """Format GPU section to match the UI GPU card."""
         lines = ["<strong>GPU</strong>"]
-        result = specs.get('VRAMTest')
-        if result:
+        for key, label in [('GPUCoreTest', 'GPU core (OpenCL)'), ('VRAMTest', 'VRAM test (memtest_vulkan)')]:
+            result = specs.get(key)
+            if not result:
+                continue
             parts = [escape(str(result['status'])), escape(str(result['reason']))]
             for key, suffix in [('elapsed', 's'), ('peak_c', '°C peak core'), ('peak_load', '% peak GPU load')]:
                 if result.get(key) is not None:
                     parts.append(f"{result[key]:g}{suffix}")
-            lines.append("<strong>VRAM test (memtest_vulkan):</strong> " + " · ".join(parts))
+            lines.append(f"<strong>{label}:</strong> " + " · ".join(parts))
 
         gpu_raw = specs.get('GPU', 'Unknown')
         gpu_details = specs.get('GPUDetails', {})

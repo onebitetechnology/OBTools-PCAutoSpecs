@@ -89,3 +89,111 @@ def test_child_exits_when_job_closes():
         finally:
             if proc.poll() is None:
                 proc.kill()
+
+
+@pytest.mark.parametrize('code,free,retry', [(68, '16384', True), (68, '1200', False),
+                                             (68, 'N/A', False), (1, '16384', False)])
+def test_worker_retries_only_initialization_abort(monkeypatch, tmp_path, code, free, retry):
+    from unittest.mock import MagicMock
+    monkeypatch.setitem(sys.modules, 'win32job', Mock())
+    monkeypatch.setattr(w, '_driver_check', lambda *args: dict(status='Ready', reason='test'))
+    monkeypatch.setattr(w, '_vram_job', Mock())
+    monkeypatch.setattr(w, '_vram_sensor', lambda model: (45, 1))
+    monkeypatch.setattr(w, '_vram_binary', lambda *args: 'tester.exe')
+    monkeypatch.setattr('settings.get_app_dir', lambda: str(tmp_path))
+    monkeypatch.setattr('diagnostics.advanced_health._run_nvidia_smi_query',
+                        lambda *args, **kw: ['NVIDIA GeForce RTX 3090, ' + free])
+    monkeypatch.setattr(subprocess, 'CREATE_NO_WINDOW', 0, raising=False)
+    proc = MagicMock()
+    proc.stdout = io.BytesIO(b'')
+    proc.wait.return_value = code
+    popen = MagicMock()
+    popen.return_value.__enter__.return_value = proc
+    monkeypatch.setattr(subprocess, 'Popen', popen)
+    worker = w.VramWorker(GPU)
+    worker.run()
+    assert worker.outcome['status'] == 'Incomplete'
+    assert worker.outcome['exit_code'] == code
+    trace = next((tmp_path / 'logs').glob('*/autospec-gpu.log')).read_text(encoding='utf-8')
+    assert f'code {code}' in trace
+    assert popen.call_count == 1 + int(retry)
+    if retry:
+        assert popen.call_args.args[0][-1] == str(12288 * 1024**2)
+        assert '12288 MiB' in worker.outcome['reason']
+
+
+def test_preflight_stops_before_download(monkeypatch, tmp_path):
+    monkeypatch.setitem(sys.modules, 'win32job', Mock())
+    monkeypatch.setattr('settings.get_app_dir', lambda: str(tmp_path))
+    monkeypatch.setattr(w, '_vram_sensor', lambda model: (48, 1))
+    checks = Mock(side_effect=[dict(status='Unavailable', reason='No OpenCL'),
+                               dict(status='Unavailable', reason='Missing Vulkan')])
+    monkeypatch.setattr(w, '_driver_check', checks)
+    binary = Mock()
+    monkeypatch.setattr(w, '_vram_binary', binary)
+    worker = w.VramWorker(GPU)
+    worker.run()
+    binary.assert_not_called()
+    assert worker.outcome['reason'] == 'Missing Vulkan'
+    assert worker.core['reason'] == 'No OpenCL'
+    lines = ReportFormatter()._format_gpu_section(dict(GPU=GPU, VRAMTest=worker.outcome,
+                                                       GPUCoreTest=worker.core))
+    assert 'No OpenCL' in lines[1] and 'Missing Vulkan' in lines[2]
+
+
+def test_vulkan_device_match(monkeypatch):
+    import ctypes as c
+    vk = Mock()
+    def version(ptr):
+        ptr._obj.value = 0x401000
+        return 0
+
+    def devices(instance, ptr, handles):
+        ptr._obj.value = 1
+        if handles is not None:
+            handles[0] = 1234
+        return 0
+
+    def properties(handle, ptr):
+        header = (c.c_uint32 * 5).from_buffer(ptr._obj)
+        header[0], header[4] = 0x401000, 2
+        name = b'NVIDIA GeForce RTX 3090'
+        c.memmove(c.addressof(ptr._obj) + 20, name, len(name))
+    vk.vkEnumerateInstanceVersion.side_effect = version
+    vk.vkCreateInstance.return_value = 0
+    vk.vkEnumeratePhysicalDevices.side_effect = devices
+    vk.vkGetPhysicalDeviceProperties.side_effect = properties
+    monkeypatch.setattr(w, '_system_driver', lambda name: vk)
+    w._check_vulkan(GPU)
+    with pytest.raises(ValueError, match='matching'):
+        w._check_vulkan('RTX 3080')
+    assert vk.vkDestroyInstance.call_count == 2
+
+
+def test_spawned_driver_probe_exits_cleanly():
+    # Query only. No GPU load on the build host.
+    result = w._driver_check('Vulkan', 'Synthetic device', Event(), Mock())
+    assert result['status'] == 'Unavailable'
+    assert 'Vulkan' in result['reason'] and 'could not complete' not in result['reason']
+
+
+def test_opencl_readback_mismatch(monkeypatch):
+    cl = Mock()
+    def enumerate_devices(platform, kind, capacity, devices, count):
+        count._obj.value = 1
+        devices[0] = 345
+        return 0
+
+    def query(device, field, capacity, buf, size):
+        buf.value = b'NVIDIA GeForce RTX 3090'
+        return 0
+    cl.clGetPlatformIDs.side_effect = lambda cap, arr, count: enumerate_devices(None, None, cap, arr, count)
+    cl.clGetDeviceIDs.side_effect = enumerate_devices
+    cl.clGetDeviceInfo.side_effect = query
+    for method in ('Context', 'CommandQueue', 'ProgramWithSource', 'Kernel', 'Buffer'):
+        getattr(cl, 'clCreate' + method).return_value = 456
+    for method in ('BuildProgram', 'SetKernelArg', 'EnqueueNDRangeKernel', 'EnqueueReadBuffer'):
+        getattr(cl, 'cl' + method).return_value = 0
+    monkeypatch.setattr(w, '_system_driver', lambda name: cl)
+    assert w._opencl_load(GPU)[0] == 'Failed'
+    cl.clReleaseContext.assert_called_once()

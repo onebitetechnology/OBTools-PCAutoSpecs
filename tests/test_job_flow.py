@@ -413,6 +413,10 @@ def test_upload_actions_require_confirmation(gui, monkeypatch, overview):
     assert not dialog.ticket_info
     box.exec.return_value = QMessageBox.Yes.value
     button.click()
+    if not overview:
+        assert not dialog.result()
+        button.click()
+    assert api.get_ticket_customer.call_count == 2  # Declined once, confirmed once.
     assert dialog.result() == StartupDialog.DialogCode.Accepted
     assert dialog.ticket_info == info
     assert dialog.auto_upload == (not overview)
@@ -846,6 +850,8 @@ def test_hub_tech_required_before_confirmation(gui, monkeypatch, rows):
         d._name_input.setCurrentIndex(2)
         d._start_btn.click()
         d._on_confirm_ticket.assert_called_once()
+        assert not d.result()
+        d._start_btn.click()
         assert d.result() and d.tech_name == "Pat" and d.tech_id == "u2"
     else:
         d._name_input.setEditText("Jo")
@@ -880,6 +886,13 @@ def test_async_roster_and_confirmed_ticket(gui, monkeypatch):
     assert not d.result()
     d._name_input.setCurrentIndex(2)
     QTest.keyClick(d._ticket_input, Qt.Key_Return)
+    api.get_ticket_customer.assert_called_once_with("101")
+    assert not d.result() and d.ticket_info
+    assert d._scan_only.isEnabled() and d._start_btn.isEnabled()
+    assert d._start_btn.text() == "Scan && Upload"
+    QTest.keyClick(d._ticket_input, Qt.Key_Return)
+    assert not d.result()
+    d._start_btn.click()
     api.get_ticket_customer.assert_called_once_with("101")
     assert d.result() and d.auto_upload and d.tech_name == "Pat"
 
@@ -923,6 +936,9 @@ def test_ticket_after_complete_scan(scan_window, monkeypatch, mode):
             d._rescan.click()
             assert d._scan_only.isEnabled() and d._device_choice.isEnabled()
         d._start_btn.click()
+        if mode == 'rescan':
+            assert not d.result()
+            d._start_btn.click()
         return d.result()
     monkeypatch.setattr(StartupDialog, 'exec', enter)
     window._open_job_setup()
@@ -1013,3 +1029,27 @@ def test_vram_defers_upload_and_can_stop(scan_window, monkeypatch):
     w._begin_upload.assert_called_once()
     assert 'Stopped by technician' in w._begin_upload.call_args.args[1]
     assert not w._scan_in_progress
+
+
+def test_confirm_change_ticket_then_scan_only(gui, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+    api = Mock()
+    api.get_ticket_customer.side_effect = lambda number: dict(ticket_number=number, id='id' + number)
+    monkeypatch.setattr(hub, 'ticket_api', lambda: api)
+    box = Mock()
+    box.exec.return_value = QMessageBox.Yes.value
+    monkeypatch.setattr('dialogs._make_msgbox', lambda *args: box)
+    d = StartupDialog()
+    d._name_input.setText('Jo')
+    d._device_choice.setCurrentText('Desktop')
+    for number in ('101', '102'):
+        d._ticket_input.setText(number)
+        assert not d.ticket_info and not d.ticket_id
+        assert d._start_btn.text() == 'Confirm Ticket'
+        d._start_btn.click()
+        assert not d.result() and d.ticket_id == number
+        assert d._start_btn.text() == 'Scan && Upload'
+    d._scan_only.click()
+    assert d.result() and not d.auto_upload and not d.quick_upload_requested
+    assert d.ticket_info['id'] == 'id102' and d.ticket_id == '102'
+    assert api.get_ticket_customer.call_count == 2

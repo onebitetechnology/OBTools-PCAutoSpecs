@@ -332,7 +332,7 @@ class MainWindow(QMainWindow):
         self._status_bar = QStatusBar()
         self.setStatusBar(self._status_bar)
         self._status_bar.showMessage("Ready")
-        self._stop_vram = QPushButton("Stop VRAM test")
+        self._stop_vram = QPushButton("Stop GPU tests")
         self._stop_vram.clicked.connect(self._stop_vram_test)
         self._status_bar.addPermanentWidget(self._stop_vram)
         self._stop_vram.hide()
@@ -1010,7 +1010,7 @@ class MainWindow(QMainWindow):
                 worker.progress.connect(self._status_bar.showMessage)
                 worker.finished.connect(self._vram_finished)
                 self._stop_vram.show()
-                self._info_panel.set_button_text("Testing VRAM…")
+                self._info_panel.set_button_text("Testing GPU…")
                 worker.start()
                 return
             self._record_vram(dict(status="Unavailable", reason="Requires one dedicated GPU"))
@@ -1036,6 +1036,11 @@ class MainWindow(QMainWindow):
         self._stop_vram.hide()
         worker.deleteLater()
         if not self._cancelling:
+            if worker.core:
+                self._system_specs['GPUCoreTest'] = worker.core
+                core = worker.core
+                self._log_panel.append(f"  GPU core — {core['status']} · {core['reason']}\n",
+                                       'success' if core['status'] == 'Passed' else 'warning')
             self._record_vram(worker.outcome or dict(status="Incomplete", reason="No verdict"))
             self._info_panel.set_button_text("Scan Summary / Upload")
             self._finish_when_ready()
@@ -1115,7 +1120,7 @@ class MainWindow(QMainWindow):
     def _set_gpu_reminder(self, names):
         self._gpu_reminder = names
         self._gpu_detail.setText(
-            f"{names}  ·  Optional VRAM test in Job Setup. Check GPU core stability separately. "
+            f"{names}  ·  Optional GPU + VRAM check in Job Setup. "
             "Monitor temperatures before signing off.")
         self._gpu_banner.setVisible(bool(names))
         self.gpu_reminder_changed.emit(names)
@@ -1129,7 +1134,7 @@ class MainWindow(QMainWindow):
         self._set_gpu_reminder(names)
         logging.warning("Dedicated GPU detected, external stress test required: %s", names)
         self._log_panel.append(
-            f"  GPU stress test required for {names}. Check GPU core stability separately.\n", 'warning')
+            f"  GPU stress test required for {names}. Select GPU + VRAM in Job Setup.\n", 'warning')
 
     def _acknowledge_gpu(self):
         if not self._gpu_reminder:

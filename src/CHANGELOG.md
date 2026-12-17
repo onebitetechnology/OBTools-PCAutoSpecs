@@ -2,6 +2,12 @@
 
 ---
 
+## v2.2.45-beta.61 — Beta
+
+- Confirm the ticket first, then choose Scan Only or Scan & Upload.
+- Optional GPU + VRAM check with native OpenCL, Vulkan device verification and separate results.
+- Record tester output and early exit codes. Retry eligible initialization failures once with less memory.
+
 ## v2.2.45-beta.60 — Beta
 
 - Persistent dedicated GPU reminder and optional five-minute VRAM test with thermal monitoring and report results.
